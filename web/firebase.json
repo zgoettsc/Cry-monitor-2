@@ -1,0 +1,7 @@
+{
+  "hosting": {
+    "public": "public",
+    "ignore": ["firebase.json", "**/.*"],
+    "headers": [{ "source": "/flash/**", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] }]
+  }
+}

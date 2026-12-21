@@ -1,0 +1,354 @@
+"""The listening pipeline: packets -> audio store -> features -> events -> alerts.
+
+One `RoomState` per room. Audio arrives on the asyncio loop (cheap work only);
+windows are handed to a single worker thread for the heavier analysis and
+database writes.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+import numpy as np
+
+from .audio.features import Baseline, FeatureExtractor
+from .audio.ring_buffer import RingBuffer
+from .audio.store import RollingAudioStore
+from .config import CLASSES, settings
+from .db import (Event, Node, PushDevice, Room, TracePoint, User, UserRoomPrefs, now_ts, session)
+from .detect.alerts import alert_probability_threshold, should_notify
+from .detect.classifier import Embedder, RoomClassifier
+from .protocol import AudioPacket, Heartbeat, fnv1a_32
+from .push.base import Alert, PushSender
+
+log = logging.getLogger(__name__)
+
+OPEN_NOVELTY_DB = 4.0      # dB above baseline that counts as "something is happening"
+OPEN_WINDOWS = 2           # consecutive active windows to open an event (1 s)
+CLOSE_GAP_S = 3.0          # quiet needed to close an event (cries have breaths)
+MIN_EVENT_S = 1.0
+SENS_STEPS = [round(alert_probability_threshold(s / 20), 3) for s in range(21)]
+
+
+@dataclass
+class OpenEvent:
+    id: int
+    start_ts: float
+    last_active_ts: float
+    probs_sum: np.ndarray
+    n: int = 0
+    peak_dbfs: float = -120.0
+    peak_novelty: float = 0.0
+    alert_seconds_at: dict = field(default_factory=lambda: {t: 0.0 for t in SENS_STEPS})
+    sent: dict = field(default_factory=dict)        # user_id -> last push ts
+    would_alert: bool = False
+    alerted: bool = False
+    suppressed: Optional[str] = None
+
+
+@dataclass
+class RoomState:
+    room_id: int
+    ring: RingBuffer
+    fx: FeatureExtractor
+    clf: RoomClassifier
+    next_ts: float = 0.0            # wall-clock time of the next sample to arrive
+    active_run: int = 0
+    event: Optional[OpenEvent] = None
+    sec: int = 0                    # trace second being accumulated
+    sec_rows: list = field(default_factory=list)
+    alert_classes: tuple = ("cry", "scream")
+    sensitivity: float = 0.5
+    shadow: bool = True
+    calibrating_until: float = 0.0
+    calib_frames: list = field(default_factory=list)
+    baseline_saved: float = 0.0
+
+
+class Pipeline:
+    def __init__(self, embedder: Optional[Embedder], class_names: list[str],
+                 pusher: Optional[PushSender], store: Optional[RollingAudioStore] = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.embedder, self.class_names, self.pusher, self.clock = embedder, class_names, pusher, clock
+        self.store = store or RollingAudioStore(settings.audio_dir, settings.sample_rate,
+                                                settings.audio_retention_hours)
+        self.rooms: dict[int, RoomState] = {}
+        self._hash_to_node: dict[int, str] = {}
+        self._node_room: dict[str, Optional[int]] = {}
+        self._node_seen: dict[str, tuple[float, str, int, str]] = {}  # ts, ip, rssi, fw
+        self._q: "queue.Queue" = queue.Queue(maxsize=400)
+        self._embed_lock = threading.Lock()
+        self._live: dict[int, set] = {}
+        self._last_refresh = 0.0
+        self._last_prune = 0.0
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+
+    # ---------- configuration from the database ----------
+
+    def refresh(self) -> None:
+        """Reload rooms and node assignments (called every few seconds)."""
+        with session() as s:
+            for room in s.query(Room).all():
+                st = self.rooms.get(room.id)
+                if st is None:
+                    base = Baseline(bands_db=np.array(room.baseline) if room.baseline else None)
+                    st = RoomState(
+                        room_id=room.id,
+                        ring=RingBuffer(str(room.id), settings.sample_rate, settings.window_samples,
+                                        settings.hop_samples,
+                                        settings.sample_rate * settings.chunk_ms // 1000),
+                        fx=FeatureExtractor(settings.sample_rate, base),
+                        clf=RoomClassifier(room.id, self.embedder, self.class_names),
+                    )
+                    self.rooms[room.id] = st
+                st.alert_classes = tuple(room.alert_classes or ())
+                st.sensitivity, st.shadow = room.sensitivity, room.shadow_mode
+                st.clf.load_version(room.model_version)
+            live_ids = {r.id for r in s.query(Room.id).all()}
+            for rid in list(self.rooms):
+                if rid not in live_ids:
+                    del self.rooms[rid]
+            for node in s.query(Node).all():
+                self._node_room[node.id] = node.room_id
+                self._hash_to_node[fnv1a_32(node.id)] = node.id
+            # Persist what we have heard from nodes.
+            for nid, (ts, ip, rssi, fw) in list(self._node_seen.items()):
+                node = s.get(Node, nid)
+                if node is None:
+                    node = Node(id=nid)
+                    s.add(node)
+                    self._node_room[nid] = None
+                node.last_seen, node.ip, node.rssi, node.fw_version = ts, ip, rssi, fw
+            s.commit()
+        self._last_refresh = self.clock()
+
+    # ---------- packet entry points (asyncio thread) ----------
+
+    def on_heartbeat(self, hb: Heartbeat, ip: str) -> None:
+        self._hash_to_node[hb.node_hash] = hb.node_id
+        self._node_seen[hb.node_id] = (self.clock(), ip, hb.rssi, hb.fw_version)
+
+    def on_audio(self, pkt: AudioPacket) -> None:
+        node_id = self._hash_to_node.get(pkt.node_hash)
+        room_id = self._node_room.get(node_id) if node_id else None
+        st = self.rooms.get(room_id) if room_id is not None else None
+        if st is None:
+            return
+        now = self.clock()
+        pcm = np.frombuffer(pkt.pcm, dtype=np.int16)
+        dur = pcm.size / settings.sample_rate
+        # Keep a continuous timeline; resync if the node's clock drifts or it restarts.
+        if abs((now - dur) - st.next_ts) > 0.75:
+            st.next_ts = now - dur
+        ts = st.next_ts
+        st.next_ts += dur
+        self.store.append(st.room_id, pcm, ts)
+        for q in self._live.get(st.room_id, ()):
+            try:
+                q.put_nowait(pkt.pcm)
+            except Exception:  # noqa: BLE001 - slow listener; drop
+                pass
+        for win in st.ring.feed(pkt.seq, pkt.timestamp_ms, pkt.pcm, now):
+            try:
+                self._q.put_nowait((st.room_id, win.samples, st.next_ts))
+            except queue.Full:
+                log.warning("analysis is behind; dropping a window for room %s", st.room_id)
+
+    # ---------- live listen ----------
+
+    def live_subscribe(self, room_id: int, q) -> None:
+        self._live.setdefault(room_id, set()).add(q)
+
+    def live_unsubscribe(self, room_id: int, q) -> None:
+        self._live.get(room_id, set()).discard(q)
+
+    # ---------- analysis (worker thread) ----------
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="analysis", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+        self.store.close()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                room_id, samples, end_ts = self._q.get(timeout=0.5)
+            except queue.Empty:
+                self.housekeeping()
+                continue
+            try:
+                self.process_window(room_id, samples, end_ts)
+            except Exception:  # noqa: BLE001
+                log.exception("window processing failed for room %s", room_id)
+            self.housekeeping()
+
+    def housekeeping(self) -> None:
+        now = self.clock()
+        if now - self._last_refresh > 5:
+            self.refresh()
+        if now - self._last_prune > 600:
+            self._last_prune = now
+            self.store.prune(now)
+            with session() as s:
+                cutoff = int(now - settings.trace_retention_days * 86400)
+                s.query(TracePoint).filter(TracePoint.ts < cutoff).delete()
+                s.commit()
+
+    def calibrate(self, room_id: int, seconds: float = 20.0) -> None:
+        """Learn the sound machine from the next `seconds` of audio."""
+        st = self.rooms.get(room_id)
+        if st:
+            st.calib_frames = []
+            st.calibrating_until = self.clock() + seconds
+
+    def embed(self, waveform: np.ndarray):
+        with self._embed_lock:
+            return self.embedder.run(waveform)  # type: ignore[union-attr]
+
+    def process_window(self, room_id: int, samples: np.ndarray, end_ts: float) -> None:
+        st = self.rooms.get(room_id)
+        if st is None:
+            return
+        hop = settings.hop_seconds
+
+        if st.calibrating_until:
+            st.calib_frames.append(st.fx.mel.frames_db(samples))
+            if end_ts >= st.calibrating_until:
+                st.fx.baseline.calibrate(np.concatenate(st.calib_frames))
+                st.calibrating_until, st.calib_frames = 0.0, []
+                self._save_baseline(st, end_ts)
+
+        # An ongoing event must not teach the baseline (unless it turns out to be steady noise).
+        f = st.fx.process(samples, frozen=st.event is not None)
+        active = f.novelty >= OPEN_NOVELTY_DB
+        st.active_run = st.active_run + 1 if active else 0
+
+        probs = None
+        if active or st.event is not None:
+            with self._embed_lock:
+                probs, _ = st.clf.classify(samples)
+
+        if st.event is None and st.active_run >= OPEN_WINDOWS:
+            start = end_ts - settings.window_seconds - (OPEN_WINDOWS - 1) * hop
+            with session() as s:
+                row = Event(room_id=room_id, start_ts=start, end_ts=end_ts)
+                s.add(row)
+                s.commit()
+                st.event = OpenEvent(id=row.id, start_ts=start, last_active_ts=end_ts,
+                                     probs_sum=np.zeros(len(CLASSES)))
+
+        ev = st.event
+        if ev is not None and probs is not None:
+            if active:
+                ev.last_active_ts = end_ts
+                ev.probs_sum += probs
+                ev.n += 1
+                ev.peak_dbfs = max(ev.peak_dbfs, f.dbfs)
+                ev.peak_novelty = max(ev.peak_novelty, f.novelty)
+                p_alert = float(sum(probs[CLASSES.index(c)] for c in st.alert_classes if c in CLASSES))
+                for t in SENS_STEPS:
+                    if p_alert >= t:
+                        ev.alert_seconds_at[t] += hop
+                self._consider_alerts(st, ev, end_ts)
+            if end_ts - ev.last_active_ts >= CLOSE_GAP_S:
+                self._close_event(st, ev)
+
+        self._trace(st, end_ts, f.dbfs, f.novelty, probs if active else None)
+        if st.event is None and end_ts - st.baseline_saved > 300:
+            self._save_baseline(st, end_ts)
+
+    def _save_baseline(self, st: RoomState, ts: float) -> None:
+        st.baseline_saved = ts
+        if st.fx.baseline.bands_db is None:
+            return
+        with session() as s:
+            room = s.get(Room, st.room_id)
+            if room:
+                room.baseline = [round(float(x), 2) for x in st.fx.baseline.bands_db]
+                room.baseline_at = ts
+                s.commit()
+
+    def _trace(self, st: RoomState, end_ts: float, dbfs: float, novelty: float,
+               probs: Optional[np.ndarray]) -> None:
+        sec = int(end_ts)
+        if sec != st.sec and st.sec_rows:
+            rows = st.sec_rows
+            best = max(rows, key=lambda r: r[1])
+            cls = p = None
+            if best[2] is not None:
+                i = int(np.argmax(best[2]))
+                cls, p = CLASSES[i], float(best[2][i])
+            with session() as s:
+                s.merge(TracePoint(room_id=st.room_id, ts=st.sec,
+                                   dbfs=round(float(np.mean([r[0] for r in rows])), 1),
+                                   novelty=round(float(best[1]), 1), cls=cls, p=p))
+                s.commit()
+            st.sec_rows = []
+        st.sec = sec
+        st.sec_rows.append((dbfs, novelty, probs))
+
+    def _event_summary(self, ev: OpenEvent) -> tuple[str, float, dict]:
+        if ev.n == 0:
+            return "other", 0.0, {}
+        mean = ev.probs_sum / ev.n
+        i = int(np.argmax(mean))
+        return CLASSES[i], float(mean[i]), {c: round(float(v), 3) for c, v in zip(CLASSES, mean) if v >= 0.01}
+
+    def _consider_alerts(self, st: RoomState, ev: OpenEvent, now: float) -> None:
+        with session() as s:
+            users = s.query(User).all()
+            for user in users:
+                prefs = s.get(UserRoomPrefs, (user.id, st.room_id))
+                if prefs is None:
+                    prefs = UserRoomPrefs(user_id=user.id, room_id=st.room_id)
+                    s.add(prefs)
+                    s.flush()
+                d = should_notify(prefs, room_sensitivity=st.sensitivity, shadow_mode=st.shadow,
+                                  alert_seconds_at=ev.alert_seconds_at, now=now, tz=user.timezone,
+                                  last_sent=ev.sent.get(user.id))
+                if d.reason in ("too_short", "disabled", "already_sent"):
+                    continue
+                # From here the sound itself qualified; anything else is a suppression.
+                ev.would_alert = True
+                if not d.notify:
+                    ev.suppressed = ev.suppressed or d.reason
+                    ev.sent[user.id] = now    # do not re-evaluate every half second
+                    continue
+                ev.sent[user.id] = now
+                room = s.get(Room, st.room_id)
+                cls, _, _ = self._event_summary(ev)
+                alert = Alert(title=room.name if room else "Wren",
+                              body=f"{cls.capitalize()} detected for {int(now - ev.start_ts)}s",
+                              room_id=st.room_id, event_id=ev.id, tone=prefs.tone,
+                              critical=prefs.critical)
+                for dev in s.query(PushDevice).filter(PushDevice.user_id == user.id).all():
+                    if self.pusher and self.pusher.send(dev.platform, dev.token, dev.sandbox, alert):
+                        ev.alerted = True
+            s.commit()
+
+    def _close_event(self, st: RoomState, ev: OpenEvent) -> None:
+        st.event, st.active_run = None, 0
+        with session() as s:
+            row = s.get(Event, ev.id)
+            if row is None:
+                return
+            if ev.last_active_ts - ev.start_ts < MIN_EVENT_S:
+                s.delete(row)
+            else:
+                row.end_ts = ev.last_active_ts
+                row.cls, row.confidence, row.probs = self._event_summary(ev)
+                row.peak_dbfs, row.peak_novelty = ev.peak_dbfs, ev.peak_novelty
+                row.would_alert, row.alerted = ev.would_alert, ev.alerted
+                row.suppressed = None if ev.alerted else ev.suppressed
+            s.commit()

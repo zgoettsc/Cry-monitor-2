@@ -1,0 +1,569 @@
+"""HTTP API used by the iPhone app (and any future Android/web client)."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from .. import config
+from ..audio.store import save_flac, wav_bytes
+from ..config import CLASSES, VERSION, settings
+from ..db import (Event, Invite, Label, ModelVersion, Node, PushDevice, Room, TracePoint, User,
+                  UserRoomPrefs, ensure_hub_id, get_db, get_setting, now_ts, session, set_setting)
+from ..detect import train as trainer
+from . import auth
+from .auth import current_user, owner
+
+MAX_AUDIO_SECONDS = 180
+
+
+# ---------- request bodies ----------
+
+class LoginIn(BaseModel):
+    id_token: str
+    invite_code: Optional[str] = None
+    timezone: Optional[str] = None
+
+class RoomIn(BaseModel):
+    name: Optional[str] = None
+    shadow_mode: Optional[bool] = None
+    alert_classes: Optional[list[str]] = None
+    sensitivity: Optional[float] = Field(default=None, ge=0, le=1)
+
+class PrefsIn(BaseModel):
+    enabled: Optional[bool] = None
+    sensitivity: Optional[float] = Field(default=None, ge=0, le=1)
+    use_room_sensitivity: bool = False
+    min_duration_s: Optional[int] = Field(default=None, ge=1, le=600)
+    tone: Optional[str] = None
+    critical: Optional[bool] = None
+    schedules: Optional[list[dict]] = None
+    realert_minutes: Optional[int] = Field(default=None, ge=1, le=120)
+
+class LabelIn(BaseModel):
+    start_ts: float
+    end_ts: float
+    cls: str
+
+class ReviewIn(BaseModel):
+    correct: bool
+    cls: Optional[str] = None   # the right class when correct is False
+
+class NodeIn(BaseModel):
+    room_id: Optional[int] = None
+
+class PushIn(BaseModel):
+    token: str
+    platform: str = "ios"
+    sandbox: bool = False
+
+class ApnsIn(BaseModel):
+    key_p8: str
+    key_id: str
+    team_id: str
+
+class RemoteIn(BaseModel):
+    tunnel_token: str
+    public_url: str
+
+class MeIn(BaseModel):
+    name: Optional[str] = None
+    timezone: Optional[str] = None
+
+
+def _room(db: Session, room_id: int) -> Room:
+    room = db.get(Room, room_id)
+    if room is None:
+        raise HTTPException(404, "Room not found")
+    return room
+
+
+def _room_out(r: Room, db: Session) -> dict:
+    nodes = db.query(Node).filter(Node.room_id == r.id).all()
+    online = any(now_ts() - n.last_seen < settings.node_offline_seconds for n in nodes)
+    pending = db.query(Event).filter(Event.room_id == r.id, Event.reviewed_correct.is_(None)).count()
+    return {"id": r.id, "name": r.name, "shadow_mode": r.shadow_mode, "alert_classes": r.alert_classes,
+            "sensitivity": r.sensitivity, "model_version": r.model_version,
+            "has_baseline": r.baseline is not None, "baseline_at": r.baseline_at,
+            "online": online, "nodes": [n.id for n in nodes], "unreviewed": pending}
+
+
+def _node_out(n: Node) -> dict:
+    return {"id": n.id, "room_id": n.room_id, "fw_version": n.fw_version, "ip": n.ip, "rssi": n.rssi,
+            "last_seen": n.last_seen, "online": now_ts() - n.last_seen < settings.node_offline_seconds}
+
+
+def _event_out(e: Event) -> dict:
+    return {"id": e.id, "room_id": e.room_id, "start_ts": e.start_ts, "end_ts": e.end_ts, "cls": e.cls,
+            "confidence": e.confidence, "probs": e.probs, "peak_dbfs": e.peak_dbfs,
+            "peak_novelty": e.peak_novelty, "would_alert": e.would_alert, "alerted": e.alerted,
+            "suppressed": e.suppressed, "reviewed_correct": e.reviewed_correct}
+
+
+def _label_out(l: Label) -> dict:
+    return {"id": l.id, "room_id": l.room_id, "start_ts": l.start_ts, "end_ts": l.end_ts, "cls": l.cls,
+            "event_id": l.event_id, "created_at": l.created_at}
+
+
+def _prefs(db: Session, user: User, room_id: int) -> UserRoomPrefs:
+    p = db.get(UserRoomPrefs, (user.id, room_id))
+    if p is None:
+        p = UserRoomPrefs(user_id=user.id, room_id=room_id)
+        db.add(p)
+        db.commit()
+    return p
+
+
+def _prefs_out(p: UserRoomPrefs) -> dict:
+    return {"enabled": p.enabled, "sensitivity": p.sensitivity, "min_duration_s": p.min_duration_s,
+            "tone": p.tone, "critical": p.critical, "schedules": p.schedules,
+            "realert_minutes": p.realert_minutes, "snooze_until": p.snooze_until}
+
+
+def create_app(pipeline=None) -> FastAPI:
+    """Build the API. `pipeline` is the live Pipeline (None in some tests)."""
+    app = FastAPI(title="Wren hub", version=VERSION)
+    train_lock = threading.Lock()
+
+    def hub_info(db: Session) -> dict:
+        hub_id = ensure_hub_id(db)
+        return {"id": hub_id, "name": get_setting(db, "hub_name", "Wren hub"), "version": VERSION,
+                "claimed": db.query(User).count() > 0,
+                "remote_url": get_setting(db, "remote_url"), "classes": list(CLASSES)}
+
+    def add_label(db: Session, room_id: int, start: float, end: float, cls: str,
+                  user: User, event_id: Optional[int] = None) -> Label:
+        if cls not in CLASSES:
+            raise HTTPException(422, f"Unknown class '{cls}'")
+        if not (0 < end - start <= 600):
+            raise HTTPException(422, "A tag must be between 0 and 10 minutes long")
+        lab = Label(room_id=room_id, start_ts=start, end_ts=end, cls=cls, user_id=user.id, event_id=event_id)
+        db.add(lab)
+        db.flush()
+        if pipeline is not None:
+            pcm = pipeline.store.read(room_id, start, end)
+            if pcm.any():
+                path = settings.labeled_dir / str(room_id) / f"{lab.id}.flac"
+                save_flac(path, pcm, settings.sample_rate)
+                lab.audio_path = str(path)
+        # Any event fully inside the tagged span is now reviewed.
+        for ev in db.query(Event).filter(Event.room_id == room_id, Event.start_ts >= start - 0.5,
+                                         Event.end_ts <= end + 0.5).all():
+            ev.reviewed_correct = ev.cls == cls
+        db.commit()
+        maybe_train(room_id)
+        return lab
+
+    def run_training(room_id: int) -> Optional[dict]:
+        if pipeline is None or pipeline.embedder is None:
+            return None
+        with train_lock:
+            class _Locked:
+                def run(self, w):
+                    return pipeline.embed(w)
+            return trainer.train_room(room_id, _Locked())
+
+    def maybe_train(room_id: int) -> None:
+        if trainer.untrained_label_count(room_id) >= settings.auto_train_new_labels:
+            threading.Thread(target=run_training, args=(room_id,), daemon=True).start()
+
+    # ---------- hub + sign-in ----------
+
+    @app.get("/", response_class=HTMLResponse)
+    def home(db: Session = Depends(get_db)):
+        h = hub_info(db)
+        state = "paired" if h["claimed"] else "waiting to be paired from the Wren app"
+        return f"<html><body style='font-family:system-ui;margin:3em'><h1>{h['name']}</h1>" \
+               f"<p>Version {h['version']} &middot; {state}.</p></body></html>"
+
+    @app.get("/hub")
+    def hub(db: Session = Depends(get_db)):
+        return hub_info(db)
+
+    @app.post("/auth/login")
+    def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+        claims = auth.verifier(body.id_token)
+        uid, email = claims.get("sub") or claims.get("user_id"), claims.get("email", "")
+        if not uid:
+            raise HTTPException(401, "Sign-in token has no user id")
+        user = db.query(User).filter(User.google_sub == uid).one_or_none()
+        if user is None:
+            if db.query(User).count() == 0:
+                # First person to pair becomes the owner, and only from the home network.
+                if auth.is_remote(request):
+                    raise HTTPException(403, "Pair the hub from your home WiFi first")
+                role = "owner"
+            else:
+                inv = db.get(Invite, (body.invite_code or "").upper())
+                if inv is None or inv.used_by is not None or inv.expires_at < now_ts():
+                    raise HTTPException(403, "This hub already has an owner. Ask them for an invite code.")
+                role = "member"
+            user = User(google_sub=uid, email=email, name=claims.get("name", ""), role=role)
+            db.add(user)
+            db.flush()
+            if role == "member":
+                inv.used_by = user.id
+        if body.timezone:
+            user.timezone = body.timezone
+        db.commit()
+        return {"token": auth.issue_session(user), "user": _user_out(user), "hub": hub_info(db)}
+
+    def _user_out(u: User) -> dict:
+        return {"id": u.id, "email": u.email, "name": u.name, "role": u.role, "timezone": u.timezone}
+
+    @app.get("/me")
+    def me(user: User = Depends(current_user)):
+        return _user_out(user)
+
+    @app.patch("/me")
+    def me_update(body: MeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        u = db.get(User, user.id)
+        if body.name is not None: u.name = body.name
+        if body.timezone is not None: u.timezone = body.timezone
+        db.commit()
+        return _user_out(u)
+
+    @app.post("/me/push")
+    def register_push(body: PushIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        dev = db.query(PushDevice).filter(PushDevice.token == body.token).one_or_none()
+        if dev is None:
+            dev = PushDevice(token=body.token)
+            db.add(dev)
+        dev.user_id, dev.platform, dev.sandbox, dev.updated_at = user.id, body.platform, body.sandbox, now_ts()
+        db.commit()
+        return {"ok": True}
+
+    @app.post("/invites")
+    def invite(user: User = Depends(owner), db: Session = Depends(get_db)):
+        code = secrets.token_hex(3).upper()
+        db.add(Invite(code=code, created_by=user.id, expires_at=now_ts() + 7 * 86400))
+        db.commit()
+        return {"code": code, "expires_at": now_ts() + 7 * 86400}
+
+    @app.get("/users")
+    def users(_: User = Depends(current_user), db: Session = Depends(get_db)):
+        return [_user_out(u) for u in db.query(User).all()]
+
+    # ---------- rooms + nodes ----------
+
+    @app.get("/rooms")
+    def rooms(_: User = Depends(current_user), db: Session = Depends(get_db)):
+        return [_room_out(r, db) for r in db.query(Room).order_by(Room.id).all()]
+
+    @app.post("/rooms")
+    def room_create(body: RoomIn, _: User = Depends(owner), db: Session = Depends(get_db)):
+        if not body.name:
+            raise HTTPException(422, "A room needs a name")
+        r = Room(name=body.name)
+        db.add(r)
+        db.commit()
+        return _room_out(r, db)
+
+    @app.patch("/rooms/{room_id}")
+    def room_update(room_id: int, body: RoomIn, _: User = Depends(owner), db: Session = Depends(get_db)):
+        r = _room(db, room_id)
+        if body.name is not None: r.name = body.name
+        if body.shadow_mode is not None: r.shadow_mode = body.shadow_mode
+        if body.sensitivity is not None: r.sensitivity = body.sensitivity
+        if body.alert_classes is not None:
+            bad = [c for c in body.alert_classes if c not in CLASSES]
+            if bad:
+                raise HTTPException(422, f"Unknown classes: {bad}")
+            r.alert_classes = body.alert_classes
+        db.commit()
+        return _room_out(r, db)
+
+    @app.delete("/rooms/{room_id}")
+    def room_delete(room_id: int, _: User = Depends(owner), db: Session = Depends(get_db)):
+        db.delete(_room(db, room_id))
+        db.commit()
+        return {"ok": True}
+
+    @app.post("/rooms/{room_id}/calibrate")
+    def calibrate(room_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+        _room(db, room_id)
+        if pipeline is None:
+            raise HTTPException(503, "Listening service is not running")
+        pipeline.calibrate(room_id)
+        return {"ok": True, "seconds": 20}
+
+    @app.get("/rooms/{room_id}/prefs")
+    def prefs_get(room_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        _room(db, room_id)
+        return _prefs_out(_prefs(db, user, room_id))
+
+    @app.put("/rooms/{room_id}/prefs")
+    def prefs_put(room_id: int, body: PrefsIn, user: User = Depends(current_user),
+                  db: Session = Depends(get_db)):
+        _room(db, room_id)
+        p = _prefs(db, user, room_id)
+        for k in ("enabled", "min_duration_s", "tone", "critical", "schedules", "realert_minutes", "sensitivity"):
+            v = getattr(body, k)
+            if v is not None:
+                setattr(p, k, v)
+        if body.use_room_sensitivity:
+            p.sensitivity = None
+        db.commit()
+        return _prefs_out(p)
+
+    @app.post("/rooms/{room_id}/snooze")
+    def snooze(room_id: int, minutes: int = Query(ge=0, le=720), user: User = Depends(current_user),
+               db: Session = Depends(get_db)):
+        p = _prefs(db, user, room_id)
+        p.snooze_until = now_ts() + minutes * 60 if minutes else 0.0
+        db.commit()
+        return _prefs_out(p)
+
+    @app.get("/nodes")
+    def nodes(_: User = Depends(current_user), db: Session = Depends(get_db)):
+        return [_node_out(n) for n in db.query(Node).order_by(Node.first_seen).all()]
+
+    @app.patch("/nodes/{node_id}")
+    def node_update(node_id: str, body: NodeIn, _: User = Depends(owner), db: Session = Depends(get_db)):
+        n = db.get(Node, node_id)
+        if n is None:
+            raise HTTPException(404, "Monitor not found")
+        if body.room_id is not None:
+            _room(db, body.room_id)
+        n.room_id = body.room_id
+        db.commit()
+        if pipeline is not None:
+            pipeline.refresh()
+        return _node_out(n)
+
+    @app.delete("/nodes/{node_id}")
+    def node_delete(node_id: str, _: User = Depends(owner), db: Session = Depends(get_db)):
+        n = db.get(Node, node_id)
+        if n:
+            db.delete(n)
+            db.commit()
+        return {"ok": True}
+
+    # ---------- timeline, audio, events, tags ----------
+
+    @app.get("/rooms/{room_id}/timeline")
+    def timeline(room_id: int, start: float, end: float, points: int = Query(600, ge=10, le=3000),
+                 _: User = Depends(current_user), db: Session = Depends(get_db)):
+        """The sound tracing graph: level and above-baseline novelty over time,
+        thinned to about `points` samples, plus the events and tags in range."""
+        _room(db, room_id)
+        if end <= start or end - start > 3 * 86400:
+            raise HTTPException(422, "Bad time range")
+        rows = db.query(TracePoint).filter(TracePoint.room_id == room_id, TracePoint.ts >= int(start),
+                                           TracePoint.ts < int(end)).order_by(TracePoint.ts).all()
+        step = max(1, int((end - start) // points))
+        out: list[dict] = []
+        bucket: list[TracePoint] = []
+        for r in rows + [None]:  # type: ignore[list-item]
+            if r is not None and (not bucket or r.ts // step == bucket[0].ts // step):
+                bucket.append(r)
+                continue
+            if bucket:
+                top = max(bucket, key=lambda b: b.novelty)
+                out.append({"ts": (bucket[0].ts // step) * step,
+                            "dbfs": max(b.dbfs for b in bucket), "novelty": top.novelty,
+                            "cls": top.cls, "p": top.p})
+            bucket = [r] if r is not None else []
+        events = db.query(Event).filter(Event.room_id == room_id, Event.end_ts >= start,
+                                        Event.start_ts <= end).order_by(Event.start_ts).all()
+        labels = db.query(Label).filter(Label.room_id == room_id, Label.end_ts >= start,
+                                        Label.start_ts <= end).order_by(Label.start_ts).all()
+        return {"step": step, "points": out, "events": [_event_out(e) for e in events],
+                "labels": [_label_out(l) for l in labels]}
+
+    @app.get("/rooms/{room_id}/audio")
+    def audio(room_id: int, start: float, end: float, _: User = Depends(current_user),
+              db: Session = Depends(get_db)):
+        _room(db, room_id)
+        if pipeline is None:
+            raise HTTPException(503, "Listening service is not running")
+        if not (0 < end - start <= MAX_AUDIO_SECONDS):
+            raise HTTPException(422, f"Audio requests are limited to {MAX_AUDIO_SECONDS} seconds")
+        pcm = pipeline.store.read(room_id, start, end)
+        if not pcm.any():
+            raise HTTPException(404, "That audio is no longer stored")
+        return Response(wav_bytes(pcm, settings.sample_rate), media_type="audio/wav")
+
+    @app.get("/rooms/{room_id}/events")
+    def events(room_id: int, unreviewed: bool = False, limit: int = Query(100, le=500),
+               before: Optional[float] = None, _: User = Depends(current_user),
+               db: Session = Depends(get_db)):
+        q = db.query(Event).filter(Event.room_id == room_id, Event.end_ts > Event.start_ts)
+        if before:
+            q = q.filter(Event.start_ts < before)
+        if unreviewed:
+            # Review queue: would-have-alerted first, then the model's least sure calls.
+            q = q.filter(Event.reviewed_correct.is_(None)).order_by(
+                Event.would_alert.desc(), Event.confidence.asc())
+        else:
+            q = q.order_by(Event.start_ts.desc())
+        return [_event_out(e) for e in q.limit(limit).all()]
+
+    @app.post("/events/{event_id}/review")
+    def review(event_id: int, body: ReviewIn, user: User = Depends(current_user),
+               db: Session = Depends(get_db)):
+        ev = db.get(Event, event_id)
+        if ev is None:
+            raise HTTPException(404, "Event not found")
+        cls = ev.cls if body.correct else body.cls
+        if cls is None:
+            raise HTTPException(422, "Say what it actually was")
+        end = min(ev.end_ts, ev.start_ts + 600)
+        lab = add_label(db, ev.room_id, ev.start_ts, end, cls, user, event_id=ev.id)
+        ev.reviewed_correct = body.correct
+        db.commit()
+        return {"event": _event_out(ev), "label": _label_out(lab)}
+
+    @app.get("/rooms/{room_id}/labels")
+    def labels(room_id: int, limit: int = Query(200, le=1000), _: User = Depends(current_user),
+               db: Session = Depends(get_db)):
+        q = db.query(Label).filter(Label.room_id == room_id).order_by(Label.start_ts.desc())
+        return [_label_out(l) for l in q.limit(limit).all()]
+
+    @app.post("/rooms/{room_id}/labels")
+    def label_create(room_id: int, body: LabelIn, user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+        _room(db, room_id)
+        return _label_out(add_label(db, room_id, body.start_ts, body.end_ts, body.cls, user))
+
+    @app.delete("/labels/{label_id}")
+    def label_delete(label_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+        lab = db.get(Label, label_id)
+        if lab:
+            if lab.audio_path:
+                Path(lab.audio_path).unlink(missing_ok=True)
+            db.delete(lab)
+            db.commit()
+        return {"ok": True}
+
+    # ---------- model ----------
+
+    @app.get("/rooms/{room_id}/model")
+    def model(room_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+        r = _room(db, room_id)
+        mv = db.query(ModelVersion).filter(ModelVersion.room_id == room_id).order_by(
+            ModelVersion.version.desc()).first()
+        counts: dict[str, int] = {}
+        for lab in db.query(Label).filter(Label.room_id == room_id).all():
+            counts[lab.cls] = counts.get(lab.cls, 0) + 1
+        reviewed = db.query(Event).filter(Event.room_id == room_id, Event.reviewed_correct.isnot(None))
+        return {"version": r.model_version, "trained_at": mv.created_at if mv else None,
+                "metrics": mv.metrics if mv else None, "labels": counts,
+                "labels_needed": max(0, trainer.MIN_LABELS - sum(counts.values())),
+                "reviewed": reviewed.count(),
+                "reviewed_correct": reviewed.filter(Event.reviewed_correct.is_(True)).count()}
+
+    @app.post("/rooms/{room_id}/train")
+    def train(room_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+        _room(db, room_id)
+        result = run_training(room_id)
+        if result is None:
+            raise HTTPException(409, f"Need at least {trainer.MIN_LABELS} tags of at least two kinds first")
+        return result
+
+    # ---------- live listen ----------
+
+    @app.websocket("/rooms/{room_id}/live")
+    async def live(ws: WebSocket, room_id: int):
+        """Raw 16 kHz mono int16 PCM, one binary frame per network packet."""
+        with session() as db:
+            try:
+                auth._user_from_token(ws.query_params.get("token"), db)
+            except HTTPException:
+                await ws.close(code=4401)
+                return
+        await ws.accept()
+        if pipeline is None:
+            await ws.close(code=1011)
+            return
+        q: asyncio.Queue = asyncio.Queue(maxsize=100)
+        pipeline.live_subscribe(room_id, q)
+        try:
+            while True:
+                await ws.send_bytes(await q.get())
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            pipeline.live_unsubscribe(room_id, q)
+
+    # ---------- system ----------
+
+    @app.get("/system")
+    def system(_: User = Depends(current_user), db: Session = Depends(get_db)):
+        usage = shutil.disk_usage(settings.data_dir)
+        pusher = getattr(pipeline, "pusher", None)
+        return {**hub_info(db), "disk_free_gb": round(usage.free / 1e9, 1),
+                "disk_total_gb": round(usage.total / 1e9, 1),
+                "push_configured": bool(pusher and getattr(pusher, "configured", lambda: False)()),
+                "model_ready": bool(pipeline and pipeline.embedder is not None),
+                "audio_retention_hours": settings.audio_retention_hours,
+                "firmware_version": _fw_version()}
+
+    @app.put("/system/apns")
+    def apns(body: ApnsIn, _: User = Depends(owner)):
+        pusher = getattr(pipeline, "pusher", None)
+        if pusher is None or not hasattr(pusher, "configure"):
+            raise HTTPException(503, "Push service is not running")
+        pusher.configure(body.key_p8, body.key_id, body.team_id)
+        return {"ok": True}
+
+    @app.post("/system/test-push")
+    def test_push(user: User = Depends(current_user), db: Session = Depends(get_db)):
+        from ..push.base import Alert
+        pusher = getattr(pipeline, "pusher", None)
+        sent = 0
+        for dev in db.query(PushDevice).filter(PushDevice.user_id == user.id).all():
+            if pusher and pusher.send(dev.platform, dev.token, dev.sandbox,
+                                      Alert("Wren", "Test alert. Alerts are working.", 0, 0)):
+                sent += 1
+        return {"sent": sent}
+
+    @app.put("/system/remote")
+    def remote(body: RemoteIn, _: User = Depends(owner), db: Session = Depends(get_db)):
+        """Turn on away-from-home access with a Cloudflare tunnel token."""
+        try:
+            subprocess.run(["sudo", "-n", "/usr/local/bin/wren-remote", body.tunnel_token],
+                           check=True, capture_output=True, timeout=120)
+        except (subprocess.SubprocessError, FileNotFoundError) as e:
+            raise HTTPException(500, f"Could not start remote access: {e}") from e
+        set_setting(db, "remote_url", body.public_url.rstrip("/"))
+        db.commit()
+        return hub_info(db)
+
+    @app.post("/system/update")
+    def update(_: User = Depends(owner)):
+        try:
+            subprocess.Popen(["sudo", "-n", "/usr/local/bin/wren-update"])
+        except FileNotFoundError as e:
+            raise HTTPException(500, "Updater is not installed on this hub") from e
+        return {"ok": True, "note": "The hub will restart in a minute or two"}
+
+    # ---------- firmware for the monitors (no sign-in: they are on the home network) ----------
+
+    def _fw_version() -> Optional[str]:
+        f = settings.firmware_dir / "version.txt"
+        return f.read_text().strip() if f.exists() else None
+
+    @app.get("/firmware/manifest")
+    def fw_manifest():
+        return {"version": _fw_version(), "path": "/firmware/node.bin"}
+
+    @app.get("/firmware/node.bin")
+    def fw_bin():
+        f = settings.firmware_dir / "node.bin"
+        if not f.exists():
+            raise HTTPException(404, "No firmware available")
+        return FileResponse(f, media_type="application/octet-stream")
+
+    return app

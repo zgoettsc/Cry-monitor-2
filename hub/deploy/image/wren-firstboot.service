@@ -1,0 +1,15 @@
+[Unit]
+Description=Install the Wren hub on first boot
+After=network-online.target cloud-final.service
+Wants=network-online.target
+ConditionPathExists=!/opt/wren/.installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wren-firstboot
+RemainAfterExit=yes
+TimeoutStartSec=0
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

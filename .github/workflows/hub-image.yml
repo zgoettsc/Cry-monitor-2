@@ -1,0 +1,41 @@
+# Builds the ready-made hub card image and the Raspberry Pi Imager list that
+# offers it (with WiFi setup). Linux runner.
+#   - On pull requests it only checks that the image builds.
+#   - From the Actions tab ("Run workflow") or when the image recipe changes on
+#     main, it publishes to the "hub-image-latest" release.
+name: Hub card image
+
+on:
+  pull_request:
+    paths: ['hub/deploy/**', '.github/workflows/hub-image.yml']
+  push:
+    branches: [main]
+    paths: ['hub/deploy/**', '.github/workflows/hub-image.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      ASSET_BASE: https://github.com/${{ github.repository }}/releases/download/hub-image-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: sudo bash hub/deploy/image/build.sh "${{ github.repository }}" "$GITHUB_WORKSPACE/out" "$ASSET_BASE"
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sudo chown -R "$USER" out
+          gh release view hub-image-latest >/dev/null 2>&1 || \
+            gh release create hub-image-latest --title "Hub card image (latest)" \
+              --notes "Write this with Raspberry Pi Imager. See docs/SETUP.md."
+          gh release upload hub-image-latest out/wren-hub.img.xz out/wren-imager.json --clobber

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs once on a freshly written card: waits for the internet, installs the
+# hub, and never runs again. Retries on the next boot if it fails.
+set -u
+LOG=/var/log/wren-firstboot.log
+exec >>"$LOG" 2>&1
+echo "=== $(date) first boot ==="
+for i in $(seq 1 120); do
+  if curl -fsS --max-time 5 https://deb.debian.org >/dev/null 2>&1; then break; fi
+  sleep 5
+done
+if WREN_SRC=/opt/wren/src bash /opt/wren/src/hub/deploy/install.sh; then
+  touch /opt/wren/.installed
+  echo "=== $(date) installed ==="
+else
+  echo "=== $(date) install failed; will retry on next boot ==="
+  exit 1
+fi

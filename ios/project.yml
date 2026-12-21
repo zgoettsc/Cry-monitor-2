@@ -1,0 +1,62 @@
+# The Xcode project is generated from this file by XcodeGen in CI, so there is
+# no .xcodeproj to merge or break. Edit this, not Xcode's project settings.
+name: Wren
+options:
+  bundleIdPrefix: com.goettsch
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    DEVELOPMENT_TEAM: T6TA85HP9X
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  GoogleSignIn:
+    url: https://github.com/google/GoogleSignIn-iOS
+    from: "9.0.0"
+  ESPProvision:
+    url: https://github.com/espressif/esp-idf-provisioning-ios
+    revision: 78e58f010f8539f800bce063a26d3e4c4ac596b9
+targets:
+  Wren:
+    type: application
+    platform: iOS
+    sources:
+      - path: Wren
+    dependencies:
+      - package: GoogleSignIn
+      - package: ESPProvision
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.goettsch.crymonitor
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    entitlements:
+      path: Wren/Wren.entitlements
+      properties:
+        aps-environment: development
+    info:
+      path: Wren/Info.plist
+      properties:
+        CFBundleDisplayName: Wren
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+        UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: Wren finds and talks to your hub and room monitors on your home WiFi.
+        NSBonjourServices: ["_crymonitor._tcp"]
+        NSBluetoothAlwaysUsageDescription: Wren uses Bluetooth to send your WiFi details to a new room monitor.
+        NSCameraUsageDescription: Wren does not use the camera.
+        GIDClientID: 447931504419-d65nba5aj4lskiim606e2tetftko4fl6.apps.googleusercontent.com
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLSchemes: ["com.googleusercontent.apps.447931504419-d65nba5aj4lskiim606e2tetftko4fl6"]

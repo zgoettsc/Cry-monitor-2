@@ -1,0 +1,117 @@
+"""Unit tests: wire protocol, audio store, schedules, alert decisions."""
+
+from __future__ import annotations
+
+import datetime as dt
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from crymonitor import protocol
+from crymonitor.audio.store import RollingAudioStore
+from crymonitor.db import UserRoomPrefs
+from crymonitor.detect.alerts import alert_probability_threshold, in_schedule, should_notify
+from crymonitor.push.base import Alert, ApnsSender
+
+
+def test_protocol_round_trip():
+    pcm = np.arange(480, dtype=np.int16).tobytes()
+    pkt = protocol.parse(protocol.build_audio(7, 1234, "wren-a1b2c3", pcm))
+    assert isinstance(pkt, protocol.AudioPacket)
+    assert (pkt.seq, pkt.timestamp_ms, pkt.pcm) == (7, 1234, pcm)
+    assert pkt.node_hash == protocol.fnv1a_32("wren-a1b2c3")
+    hb = protocol.parse(protocol.build_heartbeat("wren-a1b2c3", -55, 99, "2.0.0"))
+    assert isinstance(hb, protocol.Heartbeat)
+    assert (hb.node_id, hb.rssi, hb.uptime_s, hb.fw_version) == ("wren-a1b2c3", -55, 99, "2.0.0")
+
+
+def test_protocol_rejects_garbage():
+    assert protocol.parse(b"") is None
+    assert protocol.parse(b"\x00" * 64) is None
+    assert protocol.parse(protocol.build_audio(1, 1, "n", b"\x00" * 20)[:-3]) is None
+
+
+def test_store_round_trip_across_minutes(tmp_path):
+    st = RollingAudioStore(tmp_path, 16000, 36)
+    t0 = 1_800_000_030.0                      # 30 s into a minute
+    data = (np.arange(16000 * 50) % 30000).astype(np.int16)   # 50 s -> crosses the minute
+    for i in range(0, data.size, 480):
+        st.append(1, data[i:i + 480], t0 + i / 16000)
+    got = st.read(1, t0 + 10, t0 + 45)
+    assert np.array_equal(got, data[16000 * 10:16000 * 45])
+    st.close()                                # everything on disk now
+    st2 = RollingAudioStore(tmp_path, 16000, 36)
+    assert np.array_equal(st2.read(1, t0 + 10, t0 + 45), data[16000 * 10:16000 * 45])
+    assert not st2.read(1, t0 + 500, t0 + 510).any()          # missing audio is silence
+
+
+def test_store_prunes_old_audio(tmp_path):
+    st = RollingAudioStore(tmp_path, 16000, 1)
+    st.append(1, np.ones(16000, dtype=np.int16), 1_800_000_000.0)
+    st.close()
+    assert st.prune(now=1_800_000_000.0 + 1800) == 0
+    assert st.prune(now=1_800_000_000.0 + 2 * 3600) == 1
+    assert not st.read(1, 1_800_000_000.0, 1_800_000_001.0).any()
+
+
+def _at(day: int, hh: int, mm: int = 0) -> dt.datetime:
+    # 2026-12-21 is a Monday (weekday 0).
+    return dt.datetime(2026, 12, 21 + day, hh, mm, tzinfo=ZoneInfo("America/Chicago"))
+
+
+def test_schedule_windows():
+    assert in_schedule([], _at(0, 3))
+    night = [{"days": [0, 1, 2, 3, 4], "start": "19:00", "end": "07:00"}]
+    assert in_schedule(night, _at(0, 22))            # Monday night
+    assert in_schedule(night, _at(1, 3))             # early Tuesday, window started Monday
+    assert not in_schedule(night, _at(0, 12))        # Monday noon
+    assert in_schedule(night, _at(5, 3))             # early Saturday, started Friday
+    assert not in_schedule(night, _at(5, 22))        # Saturday night not included
+    nap = [{"days": [5, 6], "start": "13:00", "end": "15:00"}]
+    assert in_schedule(nap, _at(5, 14)) and not in_schedule(nap, _at(0, 14))
+
+
+def _prefs(**kw) -> UserRoomPrefs:
+    base = dict(user_id=1, room_id=1, enabled=True, sensitivity=None, min_duration_s=10, tone="default",
+                critical=False, schedules=[], realert_minutes=5, snooze_until=0.0)
+    base.update(kw)
+    return UserRoomPrefs(**base)
+
+
+def test_should_notify_rules():
+    now = _at(0, 22).timestamp()
+    t = round(alert_probability_threshold(0.5), 3)
+    args = dict(room_sensitivity=0.5, shadow_mode=False, now=now, tz="America/Chicago", last_sent=None)
+    assert should_notify(_prefs(), alert_seconds_at={t: 12.0}, **args).notify
+    assert should_notify(_prefs(), alert_seconds_at={t: 4.0}, **args).reason == "too_short"
+    assert should_notify(_prefs(enabled=False), alert_seconds_at={t: 12.0}, **args).reason == "disabled"
+    assert should_notify(_prefs(snooze_until=now + 60), alert_seconds_at={t: 12.0}, **args).reason == "snoozed"
+    day_only = [{"days": list(range(7)), "start": "08:00", "end": "18:00"}]
+    assert should_notify(_prefs(schedules=day_only), alert_seconds_at={t: 12.0}, **args).reason == "outside_schedule"
+    args["shadow_mode"] = True
+    assert should_notify(_prefs(), alert_seconds_at={t: 12.0}, **args).reason == "shadow_mode"
+    args["shadow_mode"], args["last_sent"] = False, now - 60
+    assert should_notify(_prefs(), alert_seconds_at={t: 12.0}, **args).reason == "already_sent"
+    args["last_sent"] = now - 600
+    assert should_notify(_prefs(), alert_seconds_at={t: 700.0}, **args).notify       # re-alert
+
+
+def test_higher_sensitivity_needs_less_certainty():
+    assert alert_probability_threshold(1.0) < alert_probability_threshold(0.5) < alert_probability_threshold(0.0)
+    lo, hi = round(alert_probability_threshold(0.0), 3), round(alert_probability_threshold(1.0), 3)
+    secs = {lo: 0.0, hi: 30.0}      # only weakly-confident cry seconds
+    now = _at(0, 22).timestamp()
+    args = dict(room_sensitivity=0.5, shadow_mode=False, alert_seconds_at=secs, now=now,
+                tz="America/Chicago", last_sent=None)
+    assert should_notify(_prefs(sensitivity=1.0), **args).notify
+    assert not should_notify(_prefs(sensitivity=0.0), **args).notify
+
+
+def test_apns_payload_shapes(tmp_path):
+    a = ApnsSender(tmp_path)
+    assert not a.configured()
+    p = a.payload(Alert("Room", "Cry", 1, 2, tone="chime", critical=False))
+    assert p["aps"]["sound"] == "chime.wav" and p["aps"]["interruption-level"] == "time-sensitive"
+    p = a.payload(Alert("Room", "Cry", 1, 2, critical=True))
+    assert p["aps"]["sound"] == {"critical": 1, "name": "default", "volume": 1.0}
+    assert p["event_id"] == 2

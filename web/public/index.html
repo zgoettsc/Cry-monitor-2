@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wren setup</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 17px/1.5 system-ui, -apple-system, sans-serif; max-width: 640px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1 { font-size: 1.7rem; margin-bottom: .25rem; }
+  .sub { opacity: .7; margin-top: 0; }
+  ol { padding-left: 1.2rem; }
+  li { margin: .6rem 0; }
+  .card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 12px; padding: 1.25rem; margin: 1.5rem 0; }
+  .note { font-size: .9rem; opacity: .75; }
+  code { font-size: .95em; }
+</style>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+</head>
+<body>
+<h1>Wren monitor setup</h1>
+<p class="sub">Put the software on a new room monitor. You do this once per monitor; after that they update themselves.</p>
+
+<div class="card">
+  <ol>
+    <li>Use <b>Chrome</b> or <b>Edge</b> on a computer (not a phone, not Safari).</li>
+    <li>Plug the monitor's board into the computer with a USB-C cable.</li>
+    <li>Press the button below, pick the port that appears (often "USB JTAG/serial"), and wait about a minute.</li>
+  </ol>
+  <esp-web-install-button manifest="flash/manifest.json">
+    <span slot="unsupported">This browser can't do it. Open this page in Chrome or Edge on a computer.</span>
+    <span slot="not-allowed">This page must be opened over https.</span>
+  </esp-web-install-button>
+  <p class="note" id="ver"></p>
+</div>
+
+<p><b>Then:</b> unplug it, plug it into the wall in the bedroom, open the Wren app on your iPhone and tap <b>Add a monitor</b>. The app sends it your WiFi over Bluetooth.</p>
+<p class="note">If the port never appears: hold the board's <code>BOOT</code> button while plugging in the cable, then try again.</p>
+
+<script>
+fetch('flash/manifest.json').then(r => r.json()).then(m => {
+  document.getElementById('ver').textContent = 'Software version ' + m.version;
+}).catch(() => {});
+</script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+"""API flow: pair, add a room, attach a monitor, graph, tag, review, train."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from crymonitor import protocol
+from crymonitor.api import auth
+from crymonitor.api.app import create_app
+from crymonitor.config import settings
+from crymonitor.db import Event, session
+
+from .conftest import cry, feed, snore, sound_machine
+
+
+@pytest.fixture()
+def api(hub, monkeypatch):
+    pipe, clock, pusher = hub
+    monkeypatch.setattr(auth, "verifier", lambda tok: {"sub": tok, "email": f"{tok}@x.com", "name": tok})
+    monkeypatch.setattr(settings, "auto_train_new_labels", 10_000)
+    return TestClient(create_app(pipe)), pipe, clock, pusher
+
+
+def _login(c, who="dad", **extra):
+    r = c.post("/auth/login", json={"id_token": who, **extra})
+    return r
+
+
+def test_pairing_and_invites(api):
+    c, *_ = api
+    assert c.get("/hub").json()["claimed"] is False
+    assert c.get("/rooms").status_code == 401
+    r = _login(c)
+    assert r.status_code == 200 and r.json()["user"]["role"] == "owner"
+    owner = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert c.get("/hub").json()["claimed"] is True
+    assert _login(c, "stranger").status_code == 403                 # needs an invite
+    code = c.post("/invites", headers=owner).json()["code"]
+    r2 = _login(c, "mom", invite_code=code)
+    assert r2.json()["user"]["role"] == "member"
+    assert _login(c, "third", invite_code=code).status_code == 403  # single use
+    member = {"Authorization": f"Bearer {r2.json()['token']}"}
+    assert c.post("/rooms", json={"name": "x"}, headers=member).status_code == 403
+    assert _login(c).json()["user"]["role"] == "owner"              # signing in again works
+
+
+def test_first_pairing_must_be_on_home_network(api):
+    c, *_ = api
+    r = c.post("/auth/login", json={"id_token": "dad"}, headers={"CF-Connecting-IP": "1.2.3.4"})
+    assert r.status_code == 403
+
+
+def test_full_flow(api):
+    c, pipe, clock, pusher = api
+    h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
+    room = c.post("/rooms", json={"name": "Bedroom"}, headers=h).json()
+    rid = room["id"]
+    assert room["shadow_mode"] is True and room["alert_classes"] == ["cry", "scream"]
+
+    # A monitor shows up on the network, unassigned, then gets attached to the room.
+    pipe.on_heartbeat(protocol.parse(protocol.build_heartbeat("wren-abc123", -50, 5, "2.0.0")), "10.0.0.9")
+    pipe.refresh()
+    nodes = c.get("/nodes", headers=h).json()
+    assert nodes[0]["id"] == "wren-abc123" and nodes[0]["room_id"] is None and nodes[0]["online"]
+    assert c.patch("/nodes/wren-abc123", json={"room_id": rid}, headers=h).json()["room_id"] == rid
+
+    # Real packets flow through the UDP entry point into the store.
+    pcm = (sound_machine(1, np.random.default_rng(0)) * 32767).astype(np.int16)
+    for i in range(0, pcm.size, 480):
+        clock.t += 0.03
+        pipe.on_audio(protocol.parse(protocol.build_audio(i // 480, i, "wren-abc123", pcm[i:i + 480].tobytes())))
+    assert pipe.store.read(rid, clock.t - 0.9, clock.t - 0.1).any()
+
+    # Turn off shadow mode, set alert prefs.
+    assert c.patch(f"/rooms/{rid}", json={"shadow_mode": False}, headers=h).json()["shadow_mode"] is False
+    prefs = c.put(f"/rooms/{rid}/prefs", json={"min_duration_s": 5, "tone": "chime",
+                  "schedules": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "00:00", "end": "23:59"}]},
+                  headers=h).json()
+    assert prefs["tone"] == "chime"
+    c.post("/me/push", json={"token": "abc", "sandbox": True}, headers=h)
+    pipe.refresh()
+
+    rng = np.random.default_rng(1)
+    t0 = clock.t
+    feed(pipe, clock, rid, sound_machine(60, rng))
+    feed(pipe, clock, rid, sound_machine(20, rng) + cry(20))
+    feed(pipe, clock, rid, sound_machine(20, rng))
+    feed(pipe, clock, rid, sound_machine(15, rng) + snore(15, level=0.3))
+    feed(pipe, clock, rid, sound_machine(20, rng))
+    assert len(pusher.sent) == 1 and pusher.sent[0][1].tone == "chime"
+
+    tl = c.get(f"/rooms/{rid}/timeline", params={"start": t0, "end": clock.t, "points": 100}, headers=h).json()
+    assert 50 <= len(tl["points"]) <= 140
+    assert [e["cls"] for e in tl["events"]] == ["cry", "snore"]
+    peak = max(tl["points"], key=lambda p: p["novelty"])
+    assert tl["events"][0]["start_ts"] - 2 <= peak["ts"] <= tl["events"][1]["end_ts"] + 2
+
+    ev_cry, ev_snore = tl["events"]
+    wav = c.get(f"/rooms/{rid}/audio", params={"start": ev_cry["start_ts"], "end": ev_cry["end_ts"]}, headers=h)
+    assert wav.status_code == 200 and wav.content[:4] == b"RIFF"
+    assert c.get(f"/rooms/{rid}/audio", params={"start": t0, "end": t0 + 999}, headers=h).status_code == 422
+
+    queue = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
+    assert queue[0]["id"] == ev_cry["id"]                           # would-alert first
+    r = c.post(f"/events/{ev_cry['id']}/review", json={"correct": True}, headers=h).json()
+    assert r["event"]["reviewed_correct"] is True and r["label"]["cls"] == "cry"
+    r = c.post(f"/events/{ev_snore['id']}/review", json={"correct": False, "cls": "moan"}, headers=h).json()
+    assert r["event"]["reviewed_correct"] is False and r["label"]["cls"] == "moan"
+    assert c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json() == []
+
+    # Drag-to-tag a span by hand; bad classes are refused.
+    lab = c.post(f"/rooms/{rid}/labels", json={"start_ts": t0 + 5, "end_ts": t0 + 15, "cls": "background"}, headers=h)
+    assert lab.status_code == 200
+    assert c.post(f"/rooms/{rid}/labels", json={"start_ts": t0, "end_ts": t0 + 5, "cls": "dog"}, headers=h).status_code == 422
+    m = c.get(f"/rooms/{rid}/model", headers=h).json()
+    assert m["labels"] == {"cry": 1, "moan": 1, "background": 1} and m["labels_needed"] == 5
+    assert c.post(f"/rooms/{rid}/train", headers=h).status_code == 409   # not enough yet
+
+    for i in range(6):
+        c.post(f"/rooms/{rid}/labels", json={"start_ts": t0 + 20 + i * 4, "end_ts": t0 + 24 + i * 4,
+                                             "cls": "background"}, headers=h)
+    out = c.post(f"/rooms/{rid}/train", headers=h)
+    assert out.status_code == 200 and out.json()["version"] == 1
+    assert c.get(f"/rooms/{rid}/model", headers=h).json()["version"] == 1
+
+    sysinfo = c.get("/system", headers=h).json()
+    assert sysinfo["push_configured"] and sysinfo["model_ready"]
+    assert c.post(f"/rooms/{rid}/snooze", params={"minutes": 30}, headers=h).json()["snooze_until"] > 0
+
+
+def test_live_listen_requires_sign_in(api):
+    c, pipe, *_ = api
+    with pytest.raises(Exception):
+        with c.websocket_connect("/rooms/1/live?token=bad"):
+            pass
