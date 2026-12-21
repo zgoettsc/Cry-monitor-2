@@ -1,15 +1,18 @@
 [Unit]
 Description=Install the Wren hub on first boot
-After=network-online.target cloud-final.service
-Wants=network-online.target
+# Deliberately NOT ordered against cloud-init's final stage or multi-user.target:
+# that created a start-up ordering loop. This runs on its own, in the
+# background, and waits for the internet itself.
+DefaultDependencies=no
+After=sysinit.target local-fs.target
 ConditionPathExists=!/opt/wren/.installed
 
 [Service]
-Type=oneshot
+Type=simple
 ExecStart=/usr/local/sbin/wren-firstboot
-RemainAfterExit=yes
-TimeoutStartSec=0
-StandardOutput=journal+console
+Restart=on-failure
+RestartSec=60
+StandardOutput=journal
 
 [Install]
 WantedBy=multi-user.target
