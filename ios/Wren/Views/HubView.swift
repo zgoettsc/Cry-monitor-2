@@ -11,11 +11,26 @@ struct HubView: View {
     @State private var confirmUnpair = false
     @State private var updating = false
     @State private var pushResult: String?
+    @State private var addingRoom = false
+    @State private var newRoomName = ""
+    @Environment(\.dismiss) private var dismiss
 
     private var isOwner: Bool { state.user?.isOwner == true }
 
     var body: some View {
         List {
+            Group {
+            Section {
+                ForEach(state.rooms) { room in
+                    LabeledContent(room.name, value: room.nodes.isEmpty ? "No monitor" : (room.online ? "Online" : "Offline"))
+                }
+                if isOwner {
+                    Button { addingRoom = true } label: { Label("Add a room", systemImage: "plus.circle.fill") }
+                }
+            } header: {
+                Text("Rooms")
+            }
+
             Section {
                 if state.nodes.isEmpty {
                     Text("No monitors yet").foregroundStyle(.secondary)
@@ -121,6 +136,26 @@ struct HubView: View {
                 Button("Disconnect from this hub", role: .destructive) { confirmUnpair = true }
                 Button("Sign out", role: .destructive) { state.signOut() }
             }
+            }
+            .listRowBackground(Theme.card)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.bg.ignoresSafeArea())
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        .alert("New room", isPresented: $addingRoom) {
+            TextField("Name (for example, Nursery)", text: $newRoomName)
+            Button("Add") {
+                let name = newRoomName.trimmingCharacters(in: .whitespaces)
+                newRoomName = ""
+                guard !name.isEmpty else { return }
+                Task {
+                    await state.run {
+                        let _: Room = try await HubClient.shared.call("POST", "rooms", body: ["name": name])
+                    }
+                    await state.refresh()
+                }
+            }
+            Button("Cancel", role: .cancel) { newRoomName = "" }
         }
         .navigationTitle("Hub")
         .task { await load() }

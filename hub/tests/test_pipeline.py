@@ -49,7 +49,7 @@ def test_cry_over_sound_machine_alerts_once(hub):
     assert ev.cls == "cry" and ev.alerted and ev.would_alert
     assert 15 <= ev.end_ts - ev.start_ts <= 24
     assert len(pusher.sent) == 1                           # not one per half-second
-    assert "Cry" in pusher.sent[0][1].body
+    assert pusher.sent[0][1].body.startswith("Crying for ")
 
 
 def test_short_cry_is_logged_but_does_not_alert(hub):
@@ -136,3 +136,35 @@ def test_training_on_tags_overrides_the_fallback(hub):
     ev = _events()[-1]
     assert ev.cls == "talking" and not ev.would_alert
     assert pusher.sent == []
+
+
+def test_alert_wording():
+    from crymonitor.pipeline import alert_text
+    assert alert_text("cry", 20.4, repeat=False) == "Crying for 20 seconds"
+    assert alert_text("scream", 5, repeat=False) == "Screaming for 5 seconds"
+    assert alert_text("cry", 300, repeat=True) == "Still crying, 5 minutes in"
+    assert alert_text("cry", 70, repeat=True) == "Still crying, 1 minute in"
+
+
+def test_live_status_and_repeat_alerts_and_not_a_cry(hub):
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    with session() as s:
+        p = s.get(UserRoomPrefs, (1, 1))
+        p.realert_minutes = 1
+        s.commit()
+    rng = np.random.default_rng(8)
+    feed(pipe, clock, 1, sound_machine(60, rng))
+    assert pipe.live_status(1)["active"] is None
+    feed(pipe, clock, 1, sound_machine(20, rng) + cry(20))
+    live = pipe.live_status(1)
+    assert live["active"]["cls"] == "cry" and live["active"]["alerted"] and live["novelty"] > 4
+    assert len(pusher.sent) == 1
+    feed(pipe, clock, 1, sound_machine(70, rng) + cry(70))        # still going: one repeat
+    assert len(pusher.sent) == 2
+    assert pusher.sent[1][1].body.startswith("Still crying, ")
+    pipe.mute_event(live["active"]["event_id"], 1)                # "Not a cry" pressed
+    feed(pipe, clock, 1, sound_machine(90, rng) + cry(90))
+    assert len(pusher.sent) == 2                                  # no more repeats
+    feed(pipe, clock, 1, sound_machine(15, rng))
+    assert pipe.live_status(1)["active"] is None

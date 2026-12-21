@@ -35,6 +35,19 @@ MIN_EVENT_S = 1.0
 SENS_STEPS = [round(alert_probability_threshold(s / 20), 3) for s in range(21)]
 
 
+GERUNDS = {"cry": "Crying", "scream": "Screaming", "whimper": "Whimpering", "talking": "Talking",
+           "moan": "Moaning", "breathing": "Loud breathing", "snore": "Snoring", "cough": "Coughing"}
+
+
+def alert_text(cls: str, seconds: float, repeat: bool) -> str:
+    """The line shown on the lock screen."""
+    word = GERUNDS.get(cls, "Noise")
+    if repeat:
+        minutes = max(1, int(round(seconds / 60)))
+        return f"Still {word.lower()}, {minutes} minute{'' if minutes == 1 else 's'} in"
+    return f"{word} for {int(seconds)} seconds"
+
+
 @dataclass
 class OpenEvent:
     id: int
@@ -46,6 +59,9 @@ class OpenEvent:
     peak_novelty: float = 0.0
     alert_seconds_at: dict = field(default_factory=lambda: {t: 0.0 for t in SENS_STEPS})
     sent: dict = field(default_factory=dict)        # user_id -> last push ts
+    pushed: set = field(default_factory=set)        # users who have had a real alert for this event
+    muted: set = field(default_factory=set)         # users who pressed "Not a cry"
+    cls: str = "other"
     would_alert: bool = False
     alerted: bool = False
     suppressed: Optional[str] = None
@@ -65,6 +81,7 @@ class RoomState:
     alert_classes: tuple = ("cry", "scream")
     sensitivity: float = 0.5
     shadow: bool = True
+    novelty: float = 0.0            # latest dB above the sound machine
     calibrating_until: float = 0.0
     calib_frames: list = field(default_factory=list)
     baseline_saved: float = 0.0
@@ -232,6 +249,7 @@ class Pipeline:
         # An ongoing event must not teach the baseline (unless it turns out to be steady noise).
         f = st.fx.process(samples, frozen=st.event is not None)
         active = f.novelty >= OPEN_NOVELTY_DB
+        st.novelty = f.novelty
         st.active_run = st.active_run + 1 if active else 0
 
         probs = None
@@ -256,6 +274,7 @@ class Pipeline:
                 ev.n += 1
                 ev.peak_dbfs = max(ev.peak_dbfs, f.dbfs)
                 ev.peak_novelty = max(ev.peak_novelty, f.novelty)
+                ev.cls = self._event_summary(ev)[0]
                 p_alert = float(sum(probs[CLASSES.index(c)] for c in st.alert_classes if c in CLASSES))
                 for t in SENS_STEPS:
                     if p_alert >= t:
@@ -309,6 +328,8 @@ class Pipeline:
         with session() as s:
             users = s.query(User).all()
             for user in users:
+                if user.id in ev.muted:
+                    continue
                 prefs = s.get(UserRoomPrefs, (user.id, st.room_id))
                 if prefs is None:
                     prefs = UserRoomPrefs(user_id=user.id, room_id=st.room_id)
@@ -327,15 +348,35 @@ class Pipeline:
                     continue
                 ev.sent[user.id] = now
                 room = s.get(Room, st.room_id)
-                cls, _, _ = self._event_summary(ev)
                 alert = Alert(title=room.name if room else "Wren",
-                              body=f"{cls.capitalize()} detected for {int(now - ev.start_ts)}s",
+                              body=alert_text(ev.cls, now - ev.start_ts, repeat=user.id in ev.pushed),
                               room_id=st.room_id, event_id=ev.id, tone=prefs.tone,
                               critical=prefs.critical)
                 for dev in s.query(PushDevice).filter(PushDevice.user_id == user.id).all():
                     if self.pusher and self.pusher.send(dev.platform, dev.token, dev.sandbox, alert):
                         ev.alerted = True
+                        ev.pushed.add(user.id)
             s.commit()
+
+    # ---------- live status for the app ----------
+
+    def live_status(self, room_id: int) -> dict:
+        """What is happening in a room right now (read by the API thread)."""
+        st = self.rooms.get(room_id)
+        if st is None:
+            return {"novelty": 0.0, "active": None}
+        ev = st.event
+        active = None
+        if ev is not None and ev.n > 0:
+            active = {"event_id": ev.id, "cls": ev.cls, "start_ts": ev.start_ts,
+                      "alerted": ev.alerted, "would_alert": ev.would_alert}
+        return {"novelty": round(float(st.novelty), 1), "active": active}
+
+    def mute_event(self, event_id: int, user_id: int) -> None:
+        """Stop repeat alerts to one person for an event still in progress."""
+        for st in self.rooms.values():
+            if st.event is not None and st.event.id == event_id:
+                st.event.muted.add(user_id)
 
     def _close_event(self, st: RoomState, ev: OpenEvent) -> None:
         st.event, st.active_run = None, 0

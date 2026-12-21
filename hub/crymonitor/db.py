@@ -142,6 +142,8 @@ class Event(Base):
     suppressed: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     # None = not reviewed; True = model was right; False = corrected by a label.
     reviewed_correct: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    # Someone pressed "Not a cry" on the alert: a false alarm to sort out at review.
+    flagged: Mapped[bool] = mapped_column(Boolean, default=False)
     audio_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
 
 

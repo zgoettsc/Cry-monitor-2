@@ -89,11 +89,22 @@ def _room(db: Session, room_id: int) -> Room:
     return room
 
 
-def _room_out(r: Room, db: Session) -> dict:
+def _room_out(r: Room, db: Session, pipeline=None) -> dict:
     nodes = db.query(Node).filter(Node.room_id == r.id).all()
     online = any(now_ts() - n.last_seen < settings.node_offline_seconds for n in nodes)
-    pending = db.query(Event).filter(Event.room_id == r.id, Event.reviewed_correct.is_(None)).count()
-    return {"id": r.id, "name": r.name, "shadow_mode": r.shadow_mode, "alert_classes": r.alert_classes,
+    pending = db.query(Event).filter(Event.room_id == r.id, Event.reviewed_correct.is_(None),
+                                     Event.end_ts > Event.start_ts).count()
+    live = pipeline.live_status(r.id) if pipeline is not None else {"novelty": 0.0, "active": None}
+    active_id = live["active"]["event_id"] if live["active"] else -1
+    last = db.query(Event).filter(Event.room_id == r.id, Event.end_ts > Event.start_ts,
+                                  Event.id != active_id).order_by(Event.start_ts.desc()).first()
+    recent = db.query(TracePoint.novelty).filter(TracePoint.room_id == r.id).order_by(
+        TracePoint.ts.desc()).limit(27).all()
+    return {"novelty": live["novelty"], "active": live["active"],
+            "last_event": None if last is None else {"cls": last.cls, "start_ts": last.start_ts,
+                                                     "end_ts": last.end_ts, "alerted": last.alerted},
+            "recent": [round(float(x[0]), 1) for x in reversed(recent)],
+            "id": r.id, "name": r.name, "shadow_mode": r.shadow_mode, "alert_classes": r.alert_classes,
             "sensitivity": r.sensitivity, "model_version": r.model_version,
             "has_baseline": r.baseline is not None, "baseline_at": r.baseline_at,
             "online": online, "nodes": [n.id for n in nodes], "unreviewed": pending}
@@ -108,7 +119,7 @@ def _event_out(e: Event) -> dict:
     return {"id": e.id, "room_id": e.room_id, "start_ts": e.start_ts, "end_ts": e.end_ts, "cls": e.cls,
             "confidence": e.confidence, "probs": e.probs, "peak_dbfs": e.peak_dbfs,
             "peak_novelty": e.peak_novelty, "would_alert": e.would_alert, "alerted": e.alerted,
-            "suppressed": e.suppressed, "reviewed_correct": e.reviewed_correct}
+            "suppressed": e.suppressed, "reviewed_correct": e.reviewed_correct, "flagged": e.flagged}
 
 
 def _label_out(l: Label) -> dict:
@@ -259,7 +270,7 @@ def create_app(pipeline=None) -> FastAPI:
 
     @app.get("/rooms")
     def rooms(_: User = Depends(current_user), db: Session = Depends(get_db)):
-        return [_room_out(r, db) for r in db.query(Room).order_by(Room.id).all()]
+        return [_room_out(r, db, pipeline) for r in db.query(Room).order_by(Room.id).all()]
 
     @app.post("/rooms")
     def room_create(body: RoomIn, _: User = Depends(owner), db: Session = Depends(get_db)):
@@ -268,7 +279,7 @@ def create_app(pipeline=None) -> FastAPI:
         r = Room(name=body.name)
         db.add(r)
         db.commit()
-        return _room_out(r, db)
+        return _room_out(r, db, pipeline)
 
     @app.patch("/rooms/{room_id}")
     def room_update(room_id: int, body: RoomIn, _: User = Depends(owner), db: Session = Depends(get_db)):
@@ -282,7 +293,7 @@ def create_app(pipeline=None) -> FastAPI:
                 raise HTTPException(422, f"Unknown classes: {bad}")
             r.alert_classes = body.alert_classes
         db.commit()
-        return _room_out(r, db)
+        return _room_out(r, db, pipeline)
 
     @app.delete("/rooms/{room_id}")
     def room_delete(room_id: int, _: User = Depends(owner), db: Session = Depends(get_db)):
@@ -403,9 +414,10 @@ def create_app(pipeline=None) -> FastAPI:
         if before:
             q = q.filter(Event.start_ts < before)
         if unreviewed:
-            # Review queue: would-have-alerted first, then the model's least sure calls.
+            # Review queue: false alarms someone flagged, then would-have-alerted,
+            # then the model's least sure calls.
             q = q.filter(Event.reviewed_correct.is_(None)).order_by(
-                Event.would_alert.desc(), Event.confidence.asc())
+                Event.flagged.desc(), Event.would_alert.desc(), Event.confidence.asc())
         else:
             q = q.order_by(Event.start_ts.desc())
         return [_event_out(e) for e in q.limit(limit).all()]
@@ -424,6 +436,18 @@ def create_app(pipeline=None) -> FastAPI:
         ev.reviewed_correct = body.correct
         db.commit()
         return {"event": _event_out(ev), "label": _label_out(lab)}
+
+    @app.post("/events/{event_id}/not-alert")
+    def not_alert(event_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        """"Not a cry" on the lock screen: stop repeats and put it first in review."""
+        ev = db.get(Event, event_id)
+        if ev is None:
+            raise HTTPException(404, "Event not found")
+        ev.flagged = True
+        db.commit()
+        if pipeline is not None:
+            pipeline.mute_event(event_id, user.id)
+        return _event_out(ev)
 
     @app.get("/rooms/{room_id}/labels")
     def labels(room_id: int, limit: int = Query(200, le=1000), _: User = Depends(current_user),

@@ -102,8 +102,15 @@ def test_full_flow(api):
     assert wav.status_code == 200 and wav.content[:4] == b"RIFF"
     assert c.get(f"/rooms/{rid}/audio", params={"start": t0, "end": t0 + 999}, headers=h).status_code == 422
 
+    rooms = c.get("/rooms", headers=h).json()
+    assert rooms[0]["active"] is None and rooms[0]["last_event"]["cls"] == "snore"
+    assert len(rooms[0]["recent"]) == 27
+
     queue = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
     assert queue[0]["id"] == ev_cry["id"]                           # would-alert first
+    assert c.post(f"/events/{ev_snore['id']}/not-alert", headers=h).json()["flagged"] is True
+    queue = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
+    assert queue[0]["id"] == ev_snore["id"]                         # flagged false alarms come first
     r = c.post(f"/events/{ev_cry['id']}/review", json={"correct": True}, headers=h).json()
     assert r["event"]["reviewed_correct"] is True and r["label"]["cls"] == "cry"
     r = c.post(f"/events/{ev_snore['id']}/review", json={"correct": False, "cls": "moan"}, headers=h).json()

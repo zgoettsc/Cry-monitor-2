@@ -18,6 +18,8 @@ final class AppState {
     var errorMessage: String?
     /// Set when a notification is tapped, so the app opens that room.
     var openRoomID: Int?
+    /// Set by the alert's Listen button: open that room and start listening.
+    var listenRoomID: Int?
 
     private let client = HubClient.shared
     private var pushToken: String?
@@ -128,6 +130,18 @@ final class AppState {
             unpair()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Light refresh for the home screen's live status.
+    func refreshRooms() async {
+        guard phase == .ready, let r = try? await client.rooms() else { return }
+        if r != rooms { rooms = r }
+    }
+
+    func snooze(room: Int, minutes: Int) async {
+        await run {
+            let _: AlertPrefs = try await client.call("POST", "rooms/\(room)/snooze", query: ["minutes": String(minutes)])
         }
     }
 

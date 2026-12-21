@@ -10,11 +10,15 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
     var isPlayingClip = false
     var liveRoom: Int?
     var liveError: String?
+    /// Recent loudness of the live stream, 0...1, oldest first (drives the big bars).
+    var levels: [Float] = Array(repeating: 0, count: 25)
 
     private var player: AVAudioPlayer?
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var socket: URLSessionWebSocketTask?
+    private var peak: Float = 0
+    private var packets = 0
     private let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
 
     private func activateSession() {
@@ -100,7 +104,25 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
         buffer.frameLength = AVAudioFrameCount(count)
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let samples = raw.bindMemory(to: Int16.self)
-            for i in 0..<count { channel[i] = Float(Int16(littleEndian: samples[i])) / 32768.0 }
+            var sum: Float = 0
+            for i in 0..<count {
+                let v = Float(Int16(littleEndian: samples[i])) / 32768.0
+                channel[i] = v
+                sum += v * v
+            }
+            peak = max(peak, (sum / Float(count)).squareRoot())
+        }
+        packets += 1
+        if packets >= 5 {            // about 7 updates a second
+            // Map quiet room noise to short bars and a loud cry to tall ones.
+            let db = 20 * log10(max(peak, 0.0001))
+            let level = min(1, max(0, (db + 55) / 45))
+            peak = 0
+            packets = 0
+            DispatchQueue.main.async {
+                self.levels.removeFirst()
+                self.levels.append(level)
+            }
         }
         node.scheduleBuffer(buffer, completionHandler: nil)
     }
@@ -113,5 +135,6 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
         node = nil
         engine = nil
         liveRoom = nil
+        levels = Array(repeating: 0, count: 25)
     }
 }
