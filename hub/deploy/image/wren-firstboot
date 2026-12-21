@@ -5,9 +5,10 @@ set -u
 LOG=/var/log/wren-firstboot.log
 exec >>"$LOG" 2>&1
 echo "=== $(date) first boot ==="
-for i in $(seq 1 120); do
+# Wait (up to an hour) for a working internet connection, wired or WiFi.
+for i in $(seq 1 360); do
   if curl -fsS --max-time 5 https://deb.debian.org >/dev/null 2>&1; then break; fi
-  sleep 5
+  sleep 10
 done
 if WREN_SRC=/opt/wren/src bash /opt/wren/src/hub/deploy/install.sh; then
   touch /opt/wren/.installed
