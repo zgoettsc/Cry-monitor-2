@@ -1,7 +1,4 @@
-# ====== Secrets / env ======
-# NOTE: This is a private repo and we deliberately commit .env files so the
-# end user doesn't have to juggle templates. If this repo ever goes public,
-# rotate every secret below and switch to .env.example templates instead.
+# Secrets never belong in this repository. See README "Secrets".
 
 
 
