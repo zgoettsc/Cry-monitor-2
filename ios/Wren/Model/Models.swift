@@ -28,7 +28,23 @@ struct LoginResponse: Codable {
     var hub: HubInfo
 }
 
-struct Room: Codable, Identifiable, Equatable, Hashable {
+/// A sound happening in a room right now.
+struct ActiveSound: Codable, Equatable {
+    var eventId: Int
+    var cls: String
+    var startTs: Double
+    var alerted: Bool
+    var wouldAlert: Bool
+}
+
+struct LastSound: Codable, Equatable {
+    var cls: String
+    var startTs: Double
+    var endTs: Double
+    var alerted: Bool
+}
+
+struct Room: Codable, Identifiable, Equatable {
     var id: Int
     var name: String
     var shadowMode: Bool
@@ -40,6 +56,16 @@ struct Room: Codable, Identifiable, Equatable, Hashable {
     var online: Bool
     var nodes: [String]
     var unreviewed: Int
+    var novelty: Double?            // dB above the sound machine right now
+    var active: ActiveSound?
+    var lastEvent: LastSound?
+    var recent: [Double]?           // last ~27 seconds of novelty, oldest first
+
+    /// True when the sound in progress is one this room alerts on.
+    var needsAttention: Bool {
+        guard let a = active else { return false }
+        return alertClasses.contains(a.cls) && (a.alerted || a.wouldAlert)
+    }
 }
 
 struct MonitorNode: Codable, Identifiable, Equatable {
@@ -76,6 +102,7 @@ struct SoundEvent: Codable, Identifiable, Equatable {
     var alerted: Bool
     var suppressed: String?
     var reviewedCorrect: Bool?
+    var flagged: Bool?
     var start: Date { Date(timeIntervalSince1970: startTs) }
     var end: Date { Date(timeIntervalSince1970: endTs) }
     var duration: Double { endTs - startTs }
@@ -176,16 +203,48 @@ enum SoundClass {
 
     static func color(_ cls: String) -> Color {
         switch cls {
-        case "cry": return .red
-        case "scream": return .pink
-        case "whimper": return .orange
-        case "talking": return .blue
-        case "moan": return .purple
-        case "breathing": return .teal
-        case "snore": return .indigo
-        case "cough": return .brown
-        case "background": return .gray
-        default: return .secondary
+        case "cry": return Color(hex: 0xFF8A7A)
+        case "scream": return Color(hex: 0xFF6FA3)
+        case "whimper": return Color(hex: 0xF2C14E)
+        case "talking": return Color(hex: 0x7FB2FF)
+        case "moan": return Color(hex: 0xC39BFF)
+        case "breathing": return Color(hex: 0x6FD6C8)
+        case "snore": return Color(hex: 0x9AA2FF)
+        case "cough": return Color(hex: 0xD2A679)
+        case "background": return Color(hex: 0x7C8E94)
+        default: return Color(hex: 0x9FB6BC)
+        }
+    }
+
+    /// "Crying", "Snoring": the word for a sound in progress.
+    static func gerund(_ cls: String) -> String {
+        switch cls {
+        case "cry": return "Crying"
+        case "scream": return "Screaming"
+        case "whimper": return "Whimpering"
+        case "talking": return "Talking"
+        case "moan": return "Moaning"
+        case "breathing": return "Breathing"
+        case "snore": return "Snoring"
+        case "cough": return "Coughing"
+        case "background": return "Sound machine"
+        default: return "Noise"
+        }
+    }
+
+    /// "Was this a cry?"
+    static func question(_ cls: String) -> String {
+        switch cls {
+        case "cry": return "Was this a cry?"
+        case "scream": return "Was this a scream?"
+        case "whimper": return "Was this a whimper?"
+        case "talking": return "Was this talking?"
+        case "moan": return "Was this a moan?"
+        case "breathing": return "Was this breathing?"
+        case "snore": return "Was this snoring?"
+        case "cough": return "Was this a cough?"
+        case "background": return "Was this just the sound machine?"
+        default: return "Was this something else?"
         }
     }
 

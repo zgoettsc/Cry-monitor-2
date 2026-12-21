@@ -2,8 +2,9 @@ import Charts
 import SwiftUI
 
 /// The sound tracing graph. Height = how far the sound rose above the learned
-/// sound-machine baseline. Coloured bands are detected sounds; outlined bands
-/// are tags people made. Tap to pick a moment, drag to highlight a span.
+/// sound-machine baseline. Coloured bands are detected sounds, dots mark alerts,
+/// thin strips along the top are tags people made. Tap to pick a moment, drag
+/// to highlight a span.
 struct TimelineChart: View {
     let timeline: Timeline
     let range: ClosedRange<Date>
@@ -21,35 +22,51 @@ struct TimelineChart: View {
                 RectangleMark(xStart: .value("Start", clamp(ev.start)),
                               xEnd: .value("End", clamp(max(ev.end, ev.start.addingTimeInterval(minWidth)))),
                               yStart: .value("Low", 0), yEnd: .value("High", yMax))
-                    .foregroundStyle(SoundClass.color(ev.cls).opacity(ev.wouldAlert ? 0.35 : 0.18))
+                    .foregroundStyle(SoundClass.color(ev.cls).opacity(ev.wouldAlert ? 0.32 : 0.2))
             }
             ForEach(timeline.labels) { lab in
                 RectangleMark(xStart: .value("Start", clamp(lab.start)),
                               xEnd: .value("End", clamp(max(lab.end, lab.start.addingTimeInterval(minWidth)))),
-                              yStart: .value("Low", yMax * 0.92), yEnd: .value("High", yMax))
+                              yStart: .value("Low", yMax * 0.95), yEnd: .value("High", yMax))
                     .foregroundStyle(SoundClass.color(lab.cls))
             }
             ForEach(timeline.points) { p in
                 AreaMark(x: .value("Time", p.date), y: .value("Above baseline", min(p.novelty, yMax)))
-                    .foregroundStyle(Color.accentColor.opacity(0.35))
+                    .foregroundStyle(Theme.teal.opacity(0.3))
                     .interpolationMethod(.stepCenter)
+            }
+            ForEach(timeline.events.filter(\.alerted)) { ev in
+                PointMark(x: .value("Alert", clamp(ev.start.addingTimeInterval(ev.duration / 2))),
+                          y: .value("Top", yMax * 0.88))
+                    .foregroundStyle(Theme.alertLine)
+                    .symbolSize(60)
             }
             if let selection {
                 RectangleMark(xStart: .value("Start", selection.lowerBound),
                               xEnd: .value("End", selection.upperBound),
                               yStart: .value("Low", 0), yEnd: .value("High", yMax))
-                    .foregroundStyle(Color.yellow.opacity(0.35))
-                RuleMark(x: .value("Start", selection.lowerBound)).foregroundStyle(.yellow)
-                RuleMark(x: .value("End", selection.upperBound)).foregroundStyle(.yellow)
+                    .foregroundStyle(Theme.yellow.opacity(0.22))
+                RuleMark(x: .value("Start", selection.lowerBound))
+                    .foregroundStyle(Theme.yellow).lineStyle(StrokeStyle(lineWidth: 2))
+                RuleMark(x: .value("End", selection.upperBound))
+                    .foregroundStyle(Theme.yellow).lineStyle(StrokeStyle(lineWidth: 2))
             }
         }
         .chartXScale(domain: range)
         .chartYScale(domain: 0...yMax)
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                AxisGridLine().foregroundStyle(Theme.line)
+                AxisValueLabel(format: .dateTime.hour()).foregroundStyle(Theme.muted)
+            }
+        }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
-                AxisGridLine()
+                AxisGridLine().foregroundStyle(Theme.line)
                 AxisValueLabel {
-                    if let v = value.as(Double.self) { Text("+\(Int(v)) dB").font(.caption2) }
+                    if let v = value.as(Double.self) {
+                        Text("+\(Int(v)) dB").font(.caption2).foregroundStyle(Theme.muted)
+                    }
                 }
             }
         }

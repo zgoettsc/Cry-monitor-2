@@ -72,6 +72,7 @@ class ApnsSender:
                 "sound": sound,
                 "interruption-level": "critical" if alert.critical else "time-sensitive",
                 "thread-id": f"room-{alert.room_id}",
+                "category": "WREN_ALERT",   # gives the alert its Listen / Snooze / Not a cry buttons
             },
             "room_id": alert.room_id,
             "event_id": alert.event_id,

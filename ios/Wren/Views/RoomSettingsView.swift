@@ -21,6 +21,7 @@ struct RoomSettingsView: View {
 
     var body: some View {
         Form {
+            Group {
             if let prefs = Binding($prefs) {
                 Section {
                     Toggle("Alert me for this room", isOn: prefs.enabled)
@@ -71,11 +72,25 @@ struct RoomSettingsView: View {
             if isOwner {
                 Section {
                     Toggle("Learning mode (no alerts)", isOn: $shadow)
-                    ForEach(SoundClass.all.filter { $0 != "background" && $0 != "other" }, id: \.self) { cls in
-                        Toggle(SoundClass.title(cls), isOn: Binding(
-                            get: { alertClasses.contains(cls) },
-                            set: { if $0 { alertClasses.insert(cls) } else { alertClasses.remove(cls) } }))
+                    FlowLayout(spacing: 8) {
+                        ForEach(SoundClass.all.filter { $0 != "background" && $0 != "other" }, id: \.self) { cls in
+                            let on = alertClasses.contains(cls)
+                            Button {
+                                if on { alertClasses.remove(cls) } else { alertClasses.insert(cls) }
+                            } label: {
+                                Text(SoundClass.title(cls))
+                                    .font(.system(size: 15, weight: on ? .bold : .semibold))
+                                    .foregroundStyle(on ? Color.white : Theme.soft)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 44)
+                                    .background(on ? Theme.alertBg : Theme.raised, in: Capsule())
+                                    .overlay(Capsule().stroke(on ? Theme.alertLine : Color.clear, lineWidth: 1.5))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(on ? .isSelected : [])
+                        }
                     }
+                    .padding(.vertical, 6)
                 } header: {
                     Text("Room: what counts as an alert")
                 } footer: {
@@ -159,8 +174,12 @@ struct RoomSettingsView: View {
                     Button("Delete this room", role: .destructive) { confirmDelete = true }
                 }
             }
+            }
+            .listRowBackground(Theme.card)
         }
-        .navigationTitle("Settings")
+        .scrollContentBackground(.hidden)
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle("My alerts")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .onDisappear { Task { await save() } }
@@ -263,8 +282,8 @@ struct ScheduleEditor: View {
                     Text(dayNames[d])
                         .font(.footnote.bold())
                         .frame(width: 30, height: 30)
-                        .background(on ? Color.accentColor : Color.gray.opacity(0.2), in: Circle())
-                        .foregroundStyle(on ? Color.white : Color.primary)
+                        .background(on ? Theme.teal : Theme.raised, in: Circle())
+                        .foregroundStyle(on ? Theme.bg : Theme.text)
                         .onTapGesture {
                             if on { schedule.days.removeAll { $0 == d } } else { schedule.days = (schedule.days + [d]).sorted() }
                         }
