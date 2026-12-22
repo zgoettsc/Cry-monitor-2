@@ -127,17 +127,31 @@ static size_t i2s_read_int16(int16_t* out, size_t want) {
 
 // ---------- WiFi setup over Bluetooth ----------
 
+// WiFi and Bluetooth share one radio. While Bluetooth setup is running, WiFi
+// must keep its power-save mode on or it cannot scan for networks (the app's
+// network list came back empty). Power save is turned off only once setup has
+// ended and Bluetooth is released.
+static volatile bool g_prov_active = false;
+static volatile bool g_want_radio_awake = false;
+
 static void on_wifi_event(arduino_event_t* e) {
   switch (e->event_id) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       g_wifi_up = true;
+      if (!g_prov_active) g_want_radio_awake = true;
       Serial.printf("WiFi up: %s\n", WiFi.localIP().toString().c_str());
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       g_wifi_up = false;
       break;
     case ARDUINO_EVENT_PROV_START:
+      g_prov_active = true;
       Serial.println("Waiting for the Wren app to send WiFi details over Bluetooth...");
+      break;
+    case ARDUINO_EVENT_PROV_END:
+      // Bluetooth is released now, so WiFi can have the radio to itself.
+      g_prov_active = false;
+      g_want_radio_awake = true;
       break;
     case ARDUINO_EVENT_PROV_CRED_FAIL:
       Serial.println("WiFi details were wrong; waiting for another try.");
@@ -247,7 +261,6 @@ void setup() {
   // opens Bluetooth setup and waits for the app.
   WiFiProv.beginProvision(WIFI_PROV_SCHEME_BLE, WIFI_PROV_SCHEME_HANDLER_FREE_BTDM,
                           WIFI_PROV_SECURITY_1, PROV_POP, ble_name);
-  WiFi.setSleep(false);   // always-on device; keep the radio awake for steady audio
   i2s_init();
   g_last_read_ms = millis();
 }
@@ -261,6 +274,11 @@ void loop() {
     else if (now - g_button_down_ms > 5000) forget_wifi_and_restart();
   } else {
     g_button_down_ms = 0;
+  }
+
+  if (g_want_radio_awake && !g_prov_active) {
+    g_want_radio_awake = false;
+    WiFi.setSleep(false);      // always-on device; keep the radio awake for steady audio
   }
 
   if (!g_wifi_up) {            // not set up yet, or router is down: wait quietly
