@@ -45,27 +45,71 @@ def _lan_ip() -> str:
         s.close()
 
 
-async def advertise():
-    """Announce the hub on the home network so the app and monitors find it."""
+def _lan_ips() -> list[str]:
+    """Every address the hub has on the home network (WiFi and cable can both be up)."""
+    ips: list[str] = []
     try:
-        from zeroconf import ServiceInfo
-        from zeroconf.asyncio import AsyncZeroconf
-    except ImportError:
-        log.warning("zeroconf not installed; the hub will not be discoverable")
-        return None
+        import subprocess
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=3).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                ips.append(parts[parts.index("inet") + 1].split("/")[0])
+    except Exception:  # noqa: BLE001
+        pass
+    if not ips:
+        ip = _lan_ip()
+        if ip != "127.0.0.1":
+            ips = [ip]
+    return sorted(set(ips))
+
+
+def _hub_identity() -> tuple[str, bool]:
     with session() as s:
-        hub_id = get_setting(s, "hub_id", "wren")
-        claimed = s.query(User).count() > 0
-    info = ServiceInfo(
-        SERVICE, f"Wren-{hub_id}.{SERVICE}", addresses=[socket.inet_aton(_lan_ip())],
+        return get_setting(s, "hub_id", "wren"), s.query(User).count() > 0
+
+
+def _service_info(ips: list[str], hub_id: str, claimed: bool):
+    from zeroconf import ServiceInfo
+    return ServiceInfo(
+        SERVICE, f"Wren-{hub_id}.{SERVICE}", addresses=[socket.inet_aton(ip) for ip in ips],
         port=settings.api_port,
         properties={"id": hub_id, "v": VERSION, "udp": str(settings.udp_port),
                     "claimed": "1" if claimed else "0"},
         server=f"wren-{hub_id}.local.",
     )
+
+
+async def advertise():
+    """Announce the hub on the home network so the app and monitors find it."""
+    try:
+        from zeroconf.asyncio import AsyncZeroconf
+    except ImportError:
+        log.warning("zeroconf not installed; the hub will not be discoverable")
+        return None
     zc = AsyncZeroconf()
-    await zc.async_register_service(info)
+    ips = _lan_ips()
+    await zc.async_register_service(_service_info(ips, *_hub_identity()))
+    asyncio.get_running_loop().create_task(_keep_address_current(zc, ips))
     return zc
+
+
+async def _keep_address_current(zc, ips: list[str]) -> None:
+    """The hub's address can change (router hands out a new one, cable or WiFi
+    drops). Announce the new one, or the app and monitors keep calling the old."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            now = _lan_ips()
+            if now and now != ips:
+                await zc.async_update_service(_service_info(now, *_hub_identity()))
+                log.info("Hub address changed; announced the new one")
+                ips = now
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not re-announce the hub address: %s", type(e).__name__)
 
 
 def load_embedder():

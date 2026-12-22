@@ -96,6 +96,7 @@ final class AppState {
             let token = try await googleIDToken()
             let resp = try await client.login(idToken: token, invite: invite, base: base)
             client.localURL = base
+            client.hubID = resp.hub.id
             if let remote = resp.hub.remoteUrl, let url = URL(string: remote) { client.remoteURL = url }
             client.token = resp.token
             user = resp.user
@@ -130,6 +131,10 @@ final class AppState {
             hubReachable = true
             saveSnapshot()
             if let remote = h.remoteUrl, let url = URL(string: remote) { client.remoteURL = url }
+            client.hubID = h.id
+            if let host = h.hostname, !host.isEmpty, let url = URL(string: "http://\(host).local:8000") {
+                client.alternateURL = url
+            }
             if let pushToken { await sendPushToken(pushToken) }
         } catch let e as HubError where e.status == 401 {
             // Session expired: sign in to the hub again quietly if we can.
@@ -162,6 +167,7 @@ final class AppState {
         guard let data = UserDefaults.standard.data(forKey: Self.snapshotKey),
               let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
         user = snap.user; hub = snap.hub; rooms = snap.rooms; nodes = snap.nodes
+        if client.hubID == nil { client.hubID = snap.hub.id }
     }
 
     private func clearSnapshot() { UserDefaults.standard.removeObject(forKey: Self.snapshotKey) }
@@ -181,7 +187,12 @@ final class AppState {
     }
 
     func run(_ work: () async throws -> Void) async {
-        do { try await work() } catch { errorMessage = error.localizedDescription }
+        do { try await work() } catch let e as HubError where e.status == 0 {
+            // The hub is out of reach. The home screen already says so; one
+            // pop-up per screen on top of that is noise.
+            if hubReachable || user == nil { errorMessage = e.localizedDescription }
+            hubReachable = false
+        } catch { errorMessage = error.localizedDescription }
     }
 
     // MARK: notifications
