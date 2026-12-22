@@ -19,6 +19,14 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
     private var socket: URLSessionWebSocketTask?
     private var peak: Float = 0
     private var packets = 0
+    // Live audio arrives in 30 ms packets over WiFi, and some arrive late. Playing
+    // each one the instant it lands leaves a gap whenever one is late, so hold a
+    // short reserve first, and rebuild it if playback ever catches up with arrival.
+    private let reservePackets = 10              // about a third of a second
+    private let bufferLock = NSLock()
+    private var waiting: [AVAudioPCMBuffer] = []
+    private var buffering = true
+    private var scheduled = 0
     private let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
 
     private func activateSession() {
@@ -124,7 +132,29 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
                 self.levels.append(level)
             }
         }
-        node.scheduleBuffer(buffer, completionHandler: nil)
+        bufferLock.lock()
+        var toPlay: [AVAudioPCMBuffer] = []
+        if buffering {
+            waiting.append(buffer)
+            if waiting.count >= reservePackets {
+                toPlay = waiting
+                waiting = []
+                buffering = false
+            }
+        } else {
+            toPlay = [buffer]
+        }
+        scheduled += toPlay.count
+        bufferLock.unlock()
+        for b in toPlay {
+            node.scheduleBuffer(b) { [weak self] in
+                guard let self else { return }
+                self.bufferLock.lock()
+                self.scheduled -= 1
+                if self.scheduled <= 0 { self.scheduled = 0; self.buffering = true }   // ran dry: refill
+                self.bufferLock.unlock()
+            }
+        }
     }
 
     func stopLive() {
@@ -135,6 +165,9 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
         node = nil
         engine = nil
         liveRoom = nil
+        bufferLock.lock()
+        waiting = []; buffering = true; scheduled = 0
+        bufferLock.unlock()
         levels = Array(repeating: 0, count: 25)
     }
 }
