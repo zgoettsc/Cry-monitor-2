@@ -115,11 +115,17 @@ def test_full_flow(api):
     assert r["event"]["reviewed_correct"] is True and r["label"]["cls"] == "cry"
     r = c.post(f"/events/{ev_snore['id']}/review", json={"correct": False, "cls": "moan"}, headers=h).json()
     assert r["event"]["reviewed_correct"] is False and r["label"]["cls"] == "moan"
+    assert r["event"]["cls"] == "snore" and r["event"]["label_cls"] == "moan"   # the list shows the person's tag
+    listed = {e["id"]: e["label_cls"] for e in c.get(f"/rooms/{rid}/events", headers=h).json()}
+    assert listed[ev_snore["id"]] == "moan" and listed[ev_cry["id"]] == "cry"
     assert c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json() == []
 
     # Drag-to-tag a span by hand; bad classes are refused.
+    before = pipe.rooms[rid].fx.baseline.bands_db.copy()
     lab = c.post(f"/rooms/{rid}/labels", json={"start_ts": t0 + 5, "end_ts": t0 + 15, "cls": "background"}, headers=h)
     assert lab.status_code == 200
+    # Tagging a stretch as the sound machine sets the room's background from it at once.
+    assert not np.allclose(before, pipe.rooms[rid].fx.baseline.bands_db)
     assert c.post(f"/rooms/{rid}/labels", json={"start_ts": t0, "end_ts": t0 + 5, "cls": "dog"}, headers=h).status_code == 422
     m = c.get(f"/rooms/{rid}/model", headers=h).json()
     assert m["labels"] == {"cry": 1, "moan": 1, "background": 1} and m["labels_needed"] == 5

@@ -103,6 +103,10 @@ struct SoundEvent: Codable, Identifiable, Equatable {
     var suppressed: String?
     var reviewedCorrect: Bool?
     var flagged: Bool?
+    /// What a person tagged this sound as, if anyone has. Absent on older hubs.
+    var labelCls: String?
+    /// The class to show: a person's tag wins over the hub's guess.
+    var shownCls: String { labelCls ?? cls }
     var start: Date { Date(timeIntervalSince1970: startTs) }
     var end: Date { Date(timeIntervalSince1970: endTs) }
     var duration: Double { endTs - startTs }

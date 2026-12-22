@@ -261,8 +261,8 @@ struct EventRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Circle().fill(SoundClass.color(event.cls)).frame(width: 12, height: 12)
-            (Text(SoundClass.title(event.cls)).fontWeight(.semibold).foregroundColor(Theme.text)
+            Circle().fill(SoundClass.color(event.shownCls)).frame(width: 12, height: 12)
+            (Text(SoundClass.title(event.shownCls)).fontWeight(.semibold).foregroundColor(Theme.text)
              + Text(" · \(TimeText.duration(event.duration))").foregroundColor(Theme.muted))
                 .font(.system(size: 16))
             Spacer()
@@ -276,6 +276,7 @@ struct EventRow: View {
             if let ok = event.reviewedCorrect {
                 Image(systemName: ok ? "checkmark.circle.fill" : "pencil.circle.fill")
                     .font(.system(size: 14)).foregroundStyle(ok ? Theme.green : Theme.teal)
+                    .accessibilityLabel(ok ? "You confirmed this" : "You corrected this")
             }
             Text(TimeText.time(event.startTs)).font(.system(size: 14)).foregroundStyle(Theme.muted)
         }

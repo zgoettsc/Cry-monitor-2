@@ -67,6 +67,9 @@ class OpenEvent:
     suppressed: Optional[str] = None
 
 
+ADOPTABLE_CLASSES = ("other", "background")
+
+
 @dataclass
 class RoomState:
     room_id: int
@@ -229,6 +232,19 @@ class Pipeline:
             st.calib_frames = []
             st.calibrating_until = self.clock() + seconds
 
+    def set_background(self, room_id: int, pcm: np.ndarray) -> bool:
+        """Someone tagged this stretch as the sound machine: make it the room's
+        background straight away. Returns False if there was too little audio."""
+        st = self.rooms.get(room_id)
+        if st is None or pcm.size < settings.sample_rate:      # under a second
+            return False
+        samples = pcm.astype(np.float32) / 32768.0 if pcm.dtype == np.int16 else pcm
+        frames = st.fx.mel.frames_db(samples)
+        st.calibrating_until, st.calib_frames = 0.0, []
+        st.fx.baseline.calibrate(frames)
+        self._save_baseline(st, self.clock())
+        return True
+
     def embed(self, waveform: np.ndarray):
         with self._embed_lock:
             return self.embedder.run(waveform)  # type: ignore[union-attr]
@@ -247,7 +263,10 @@ class Pipeline:
                 self._save_baseline(st, end_ts)
 
         # An ongoing event must not teach the baseline (unless it turns out to be steady noise).
-        f = st.fx.process(samples, frozen=st.event is not None)
+        # A long sound may be adopted as background only if it does not sound like a
+        # voice: a baby can cry for minutes and must never become "the sound machine".
+        adoptable = st.event is None or st.event.cls in ADOPTABLE_CLASSES
+        f = st.fx.process(samples, frozen=st.event is not None, allow_adopt=adoptable)
         active = f.novelty >= OPEN_NOVELTY_DB
         st.novelty = f.novelty
         st.active_run = st.active_run + 1 if active else 0

@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from collections import deque
+
 import numpy as np
 
 N_BANDS = 32
@@ -89,14 +91,27 @@ class Baseline:
     slow: float = 0.0015        # per-window blend when above baseline
     steady_flux_db: float = 1.5
     steady_windows_to_adopt: int = 40   # 20 s of steady louder sound at 0.5 s hop
+    floor_windows: int = 60             # 30 s of history for the "quietest level held" test
+    floor_lift_db: float = 3.0          # how far the floor must rise before it is the new background
     _steady: int = field(default=0, repr=False)
+    _hist: deque = field(default_factory=lambda: deque(maxlen=60), repr=False)
+    _calm: deque = field(default_factory=lambda: deque(maxlen=60), repr=False)
 
-    def update(self, bands_db: np.ndarray, flux: float, novelty: float, frozen: bool = False) -> None:
+    def update(self, bands_db: np.ndarray, flux: float, novelty: float, frozen: bool = False,
+               allow_adopt: bool = True) -> None:
         """`frozen` (an event is in progress) blocks ordinary learning so a cry is
-        never absorbed, but a long *steady* sound is still adopted as background."""
+        never absorbed, but a long steady or floor-raising sound is still adopted
+        as background, unless `allow_adopt` is False (the event sounds like a
+        voice, so it must never become background however long it lasts)."""
         if self.bands_db is None:
             self.bands_db = bands_db.copy()
             return
+        if self._adopt_raised_floor(bands_db, allow_adopt):
+            return
+        if not frozen and self._follow_calm(bands_db):
+            return
+        # The strict test below still applies to voice-like events: a sound that
+        # barely changes from one half second to the next is never a voice.
         if novelty > 3.0 and flux < self.steady_flux_db:
             self._steady += 1
         else:
@@ -109,10 +124,48 @@ class Baseline:
             rate = np.where(bands_db <= self.bands_db, self.fast, self.slow)
         self.bands_db = self.bands_db + rate * (bands_db - self.bands_db)
 
+    def _follow_calm(self, bands_db: np.ndarray) -> bool:
+        """With no event open, sit near the top of what the background itself
+        does (its 85th percentile over the last 30 s), so a machine that swells
+        and fades does not poke above the baseline on every swell."""
+        self._calm.append(bands_db)
+        if len(self._calm) < self._calm.maxlen:
+            return False
+        calm = np.stack(self._calm)
+        low = np.percentile(calm, 20, axis=0)
+        target = low + np.minimum(np.percentile(calm, 85, axis=0) - low, 6.0)
+        self.bands_db = self.bands_db + 0.10 * (target - self.bands_db)
+        return True
+
+    def _adopt_raised_floor(self, bands_db: np.ndarray, allow: bool = True) -> bool:
+        """A real sound machine wavers too much for the 'steady' test above, so
+        also watch the quietest level the room has held over the last 30 s.
+        A machine lifts that floor and keeps it up; a cry does not, because of
+        the gaps between cries. When the floor is well above the baseline, the
+        baseline follows it. Returns True if it adopted on this window."""
+        if self._hist.maxlen != self.floor_windows:
+            self._hist = deque(self._hist, maxlen=self.floor_windows)
+        self._hist.append(bands_db)
+        if not allow or len(self._hist) < self.floor_windows:
+            return False
+        hist = np.stack(self._hist)
+        floor = np.percentile(hist, 20, axis=0)
+        lift = floor - self.bands_db
+        if np.sort(lift)[-4:].mean() < self.floor_lift_db:
+            return False
+        # Aim near the top of the machine's own swell, but never more than 6 dB
+        # above the floor, so something loud on top of it cannot drag it up.
+        target = floor + np.minimum(np.percentile(hist, 85, axis=0) - floor, 6.0)
+        self.bands_db = np.where(target > self.bands_db,
+                                 self.bands_db + 0.25 * (target - self.bands_db), self.bands_db)
+        return True
+
     def calibrate(self, frames_db: np.ndarray) -> None:
         """Set the baseline outright from a stretch of sound-machine-only audio."""
         self.bands_db = np.median(frames_db, axis=0)
         self._steady = 0
+        self._hist.clear()
+        self._calm.clear()
 
 
 class FeatureExtractor:
@@ -133,12 +186,12 @@ class FeatureExtractor:
         narrow = np.sort(diff)[-4:].mean() - 3.0
         return float(max(0.0, broad, narrow))
 
-    def process(self, samples: np.ndarray, frozen: bool = False) -> WindowFeatures:
+    def process(self, samples: np.ndarray, frozen: bool = False, allow_adopt: bool = True) -> WindowFeatures:
         frames = self.mel.frames_db(samples)
         bands = frames.mean(axis=0)
         # Window-to-window change. Steady noise barely moves; voices swing by several dB.
         flux = 0.0 if self._prev is None else float(np.mean(np.abs(bands - self._prev)))
         self._prev = bands
         nov = self.novelty_of(bands)
-        self.baseline.update(bands, flux, nov, frozen)
+        self.baseline.update(bands, flux, nov, frozen, allow_adopt)
         return WindowFeatures(dbfs=dbfs(samples), novelty=nov, bands_db=bands, flux=flux)

@@ -110,13 +110,32 @@ def _room_out(r: Room, db: Session, pipeline=None) -> dict:
             "online": online, "nodes": [n.id for n in nodes], "unreviewed": pending}
 
 
+def _events_out(db: Session, events: list) -> list[dict]:
+    """Events with the tag a person gave them (the newest tag covering each one)."""
+    if not events:
+        return []
+    room_ids = {e.room_id for e in events}
+    lo, hi = min(e.start_ts for e in events) - 600, max(e.end_ts for e in events) + 600
+    labels = db.query(Label).filter(Label.room_id.in_(room_ids), Label.end_ts >= lo,
+                                    Label.start_ts <= hi).order_by(Label.created_at).all()
+    out = []
+    for e in events:
+        tag = None
+        for lab in labels:      # oldest first, so the newest match wins
+            if lab.room_id == e.room_id and (lab.event_id == e.id or (
+                    lab.start_ts <= e.start_ts + 0.5 and lab.end_ts >= e.end_ts - 0.5)):
+                tag = lab.cls
+        out.append(_event_out(e, tag))
+    return out
+
+
 def _node_out(n: Node) -> dict:
     return {"id": n.id, "room_id": n.room_id, "fw_version": n.fw_version, "ip": n.ip, "rssi": n.rssi,
             "last_seen": n.last_seen, "online": now_ts() - n.last_seen < settings.node_offline_seconds}
 
 
-def _event_out(e: Event) -> dict:
-    return {"id": e.id, "room_id": e.room_id, "start_ts": e.start_ts, "end_ts": e.end_ts, "cls": e.cls,
+def _event_out(e: Event, label_cls: Optional[str] = None) -> dict:
+    return {"label_cls": label_cls, "id": e.id, "room_id": e.room_id, "start_ts": e.start_ts, "end_ts": e.end_ts, "cls": e.cls,
             "confidence": e.confidence, "probs": e.probs, "peak_dbfs": e.peak_dbfs,
             "peak_novelty": e.peak_novelty, "would_alert": e.would_alert, "alerted": e.alerted,
             "suppressed": e.suppressed, "reviewed_correct": e.reviewed_correct, "flagged": e.flagged}
@@ -168,6 +187,9 @@ def create_app(pipeline=None) -> FastAPI:
                 path = settings.labeled_dir / str(room_id) / f"{lab.id}.flac"
                 save_flac(path, pcm, settings.sample_rate)
                 lab.audio_path = str(path)
+                # "That's just the sound machine" should take effect now, not after training.
+                if cls == "background":
+                    pipeline.set_background(room_id, pcm)
         # Any event fully inside the tagged span is now reviewed.
         for ev in db.query(Event).filter(Event.room_id == room_id, Event.start_ts >= start - 0.5,
                                          Event.end_ts <= end + 0.5).all():
@@ -390,7 +412,7 @@ def create_app(pipeline=None) -> FastAPI:
                                         Event.start_ts <= end).order_by(Event.start_ts).all()
         labels = db.query(Label).filter(Label.room_id == room_id, Label.end_ts >= start,
                                         Label.start_ts <= end).order_by(Label.start_ts).all()
-        return {"step": step, "points": out, "events": [_event_out(e) for e in events],
+        return {"step": step, "points": out, "events": _events_out(db, list(events)),
                 "labels": [_label_out(l) for l in labels]}
 
     @app.get("/rooms/{room_id}/audio")
@@ -420,7 +442,7 @@ def create_app(pipeline=None) -> FastAPI:
                 Event.flagged.desc(), Event.would_alert.desc(), Event.confidence.asc())
         else:
             q = q.order_by(Event.start_ts.desc())
-        return [_event_out(e) for e in q.limit(limit).all()]
+        return _events_out(db, q.limit(limit).all())
 
     @app.post("/events/{event_id}/review")
     def review(event_id: int, body: ReviewIn, user: User = Depends(current_user),
@@ -435,7 +457,7 @@ def create_app(pipeline=None) -> FastAPI:
         lab = add_label(db, ev.room_id, ev.start_ts, end, cls, user, event_id=ev.id)
         ev.reviewed_correct = body.correct
         db.commit()
-        return {"event": _event_out(ev), "label": _label_out(lab)}
+        return {"event": _events_out(db, [ev])[0], "label": _label_out(lab)}
 
     @app.post("/events/{event_id}/not-alert")
     def not_alert(event_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):

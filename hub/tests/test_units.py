@@ -115,3 +115,48 @@ def test_apns_payload_shapes(tmp_path):
     p = a.payload(Alert("Room", "Cry", 1, 2, critical=True))
     assert p["aps"]["sound"] == {"critical": 1, "name": "default", "volume": 1.0}
     assert p["event_id"] == 2
+
+
+def _feed(fx, audio, sr=16000, hop=0.5, win=1.0):
+    """Run audio through the feature extractor the way the pipeline does."""
+    out = []
+    step, size = int(sr * hop), int(sr * win)
+    for i in range(0, len(audio) - size + 1, step):
+        out.append(fx.process(audio[i:i + size]).novelty)
+    return out
+
+
+def test_wavering_sound_machine_is_absorbed():
+    """A real sound machine swells and fades; it must still become background."""
+    from crymonitor.audio.features import FeatureExtractor
+    from tests.conftest import sound_machine
+    rng = np.random.default_rng(3)
+    sr = 16000
+    quiet = sound_machine(10, rng, level=0.002)
+    t = np.arange(90 * sr) / sr
+    swell = 10 ** ((3.0 * np.sin(2 * np.pi * 0.3 * t)) / 20)      # +/- 3 dB about three times a second
+    machine = sound_machine(90, rng, level=0.05) * swell
+    fx = FeatureExtractor(sr)
+    _feed(fx, quiet)
+    nov = _feed(fx, machine)
+    assert max(nov[:20]) > 10                      # it is clearly a new sound at first
+    assert max(nov[-40:]) < 4.0, max(nov[-40:])    # after a minute it no longer opens events
+
+
+def test_crying_over_the_sound_machine_is_not_absorbed():
+    """Cries come with gaps for breath, so the room's floor stays at the machine."""
+    from crymonitor.audio.features import FeatureExtractor
+    from tests.conftest import cry, sound_machine
+    rng = np.random.default_rng(4)
+    sr = 16000
+    fx = FeatureExtractor(sr)
+    _feed(fx, sound_machine(60, rng, level=0.02))
+    total = 90
+    mix = sound_machine(total, rng, level=0.02)
+    burst, gap = int(1.4 * sr), int(0.7 * sr)
+    i = 0
+    while i + burst < len(mix):
+        mix[i:i + burst] += cry(1.4, level=0.2)[:burst]
+        i += burst + gap
+    nov = _feed(fx, mix)
+    assert max(nov[-20:]) > 8.0, max(nov[-20:])    # still stands well clear after 90 s of crying
