@@ -36,7 +36,9 @@ struct HubView: View {
                     Text("No monitors yet").foregroundStyle(.secondary)
                 }
                 ForEach(state.nodes) { node in MonitorRow(node: node) }
-                if isOwner {
+                // Setting up a monitor runs over Bluetooth, so offer it even when the
+                // hub can't be reached and we don't yet know who is signed in.
+                if state.user?.isOwner ?? true {
                     Button { addingMonitor = true } label: { Label("Add a monitor", systemImage: "plus.circle.fill") }
                 }
             } header: {

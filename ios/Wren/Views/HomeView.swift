@@ -24,7 +24,7 @@ struct HomeView: View {
                                      open: { path.append(room.id) },
                                      listen: { listening = ListenTarget(id: room.id) })
                         }
-                        if state.rooms.isEmpty {
+                        if state.rooms.isEmpty && state.hubReachable {
                             Button("Open the Hub to add a room") { showHub = true }
                                 .buttonStyle(PillStyle())
                         }
@@ -100,6 +100,11 @@ struct HomeView: View {
 
     private var headlineText: (String, String) {
         let rooms = state.rooms
+        if !state.hubReachable {
+            return ("Can't reach your hub", rooms.isEmpty
+                ? "Your rooms and settings are safe on the hub. They'll be back when your phone can reach it."
+                : "Showing your rooms as last seen. Live status needs your home network or remote access.")
+        }
         if rooms.isEmpty { return ("Welcome", "Add a room and a monitor to start listening.") }
         let needing = rooms.filter(\.needsAttention)
         if let first = needing.first, let a = first.active {
