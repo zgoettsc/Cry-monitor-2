@@ -193,6 +193,13 @@ struct RoomTile: View {
         .onTapGesture(perform: open)
     }
 
+    /// "Quiet" only means something when a monitor is actually listening.
+    private var headline: String {
+        if room.nodes.isEmpty { return "Waiting" }
+        if !room.online { return "Offline" }
+        return room.active.map { SoundClass.gerund($0.cls) } ?? "Quiet"
+    }
+
     private var quietTile: some View {
         Button(action: open) {
             VStack(alignment: .leading, spacing: 14) {
@@ -202,7 +209,7 @@ struct RoomTile: View {
                     badge
                 }
                 HStack(alignment: .lastTextBaseline) {
-                    Text(room.active.map { SoundClass.gerund($0.cls) } ?? "Quiet")
+                    Text(headline)
                         .font(.system(size: 44, weight: .bold)).kerning(-1).foregroundStyle(Theme.text)
                         .lineLimit(1).minimumScaleFactor(0.6)
                     Spacer()
