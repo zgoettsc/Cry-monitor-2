@@ -328,6 +328,7 @@ struct TagSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var audio = AudioService.shared
     @State private var saving: String?
+    @State private var sharing: SharedClip?
 
     private var seconds: Double { range.upperBound.timeIntervalSince(range.lowerBound) }
 
@@ -359,6 +360,25 @@ struct TagSheet: View {
                 }
                 .buttonStyle(PillStyle())
 
+                Button {
+                    Task {
+                        await state.run {
+                            let start = range.lowerBound.timeIntervalSince1970
+                            let data = try await HubClient.shared.audio(
+                                room: roomID, start: start,
+                                end: min(range.upperBound.timeIntervalSince1970, start + 170))
+                            let stamp = Int(start)
+                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("wren-clip-\(stamp).wav")
+                            try data.write(to: url, options: .atomic)
+                            sharing = SharedClip(url: url)
+                        }
+                    }
+                } label: {
+                    Label("Share this clip", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.teal)
+                }
+                .padding(.horizontal, 6)
+
                 ClassGrid(guess: guess, busy: saving) { save($0) }
 
                 Text("One tap saves it. Tag what you hear; which sounds alert you is a separate setting."
@@ -372,6 +392,7 @@ struct TagSheet: View {
         .background(Theme.card.ignoresSafeArea())
         .presentationBackground(Theme.card)
         .onDisappear { audio.stopClip() }
+        .sheet(item: $sharing) { clip in ActivityView(items: [clip.url]) }
     }
 
     private var subtitle: String {
@@ -572,4 +593,19 @@ struct BigAnswerStyle: ButtonStyle {
             .background(fill, in: RoundedRectangle(cornerRadius: 26))
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
+}
+
+
+/// One saved clip handed to the iPhone share sheet.
+struct SharedClip: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

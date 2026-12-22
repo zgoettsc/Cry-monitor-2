@@ -140,6 +140,10 @@ def test_full_flow(api):
 
     sysinfo = c.get("/system", headers=h).json()
     assert sysinfo["push_configured"] and sysinfo["model_ready"]
+    report = c.get("/system/diagnostics", headers=h).json()["text"]
+    assert "WREN DIAGNOSTICS" in report and "ROOM " in report and "your tags:" in report
+    assert "@x.com" not in report                                    # no account details
+    assert c.get("/system/diagnostics").status_code == 401
     assert c.post(f"/rooms/{rid}/snooze", params={"minutes": 30}, headers=h).json()["snooze_until"] > 0
 
 
