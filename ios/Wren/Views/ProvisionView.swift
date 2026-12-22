@@ -35,12 +35,30 @@ struct ProvisionView: View {
                         }
                     }
                 case .wifi(let networks):
-                    Section("Choose your WiFi (2.4 GHz)") {
-                        Picker("Network", selection: $model.ssid) {
-                            ForEach(networks, id: \.self) { Text($0).tag($0) }
+                    if networks.isEmpty {
+                        Section {
+                            TextField("WiFi name", text: $model.ssid)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Look for networks again") { model.rescanNetworks() }
+                        } header: {
+                            Text("Type your WiFi name (2.4 GHz)")
+                        } footer: {
+                            Text("The monitor didn't list any networks, which can happen on the first try. Type the name exactly as it appears on your phone, or look again.")
                         }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
+                    } else {
+                        Section("Choose your WiFi (2.4 GHz)") {
+                            Picker("Network", selection: $model.ssid) {
+                                ForEach(networks, id: \.self) { Text($0).tag($0) }
+                            }
+                            .pickerStyle(.inline)
+                            .labelsHidden()
+                        }
+                        Section("Or type a network name") {
+                            TextField("WiFi name", text: $model.ssid)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
                     }
                     Section {
                         SecureField("WiFi password", text: $model.password)
@@ -141,6 +159,10 @@ final class ProvisionModel: ESPDeviceConnectionDelegate {
         cancelled = false
         waitingNodeID = nil
         step = .scanning
+        // Drop any earlier link first: a monitor that is still connected stops
+        // advertising, so a second search would not find it.
+        device?.disconnect()
+        device = nil
         ESPProvisionManager.shared.searchESPDevices(devicePrefix: "WREN_", transport: .ble, security: .secure) { devices, error in
             DispatchQueue.main.async {
                 guard !self.cancelled else { return }
@@ -176,20 +198,31 @@ final class ProvisionModel: ESPDeviceConnectionDelegate {
         }
     }
 
-    private func loadNetworks() {
-        device?.scanWifiList { networks, error in
+    /// Ask the monitor which networks it can see. Its first scan often comes back
+    /// empty, so try a few times, then fall back to typing the name.
+    private func loadNetworks(attempt: Int = 1) {
+        device?.scanWifiList { networks, _ in
             DispatchQueue.main.async {
+                guard !self.cancelled else { return }
                 var seen = Set<String>()
                 let names = (networks ?? []).sorted { $0.rssi > $1.rssi }.map(\.ssid)
                     .filter { !$0.isEmpty && seen.insert($0).inserted }
-                if names.isEmpty {
-                    self.step = .failed("The monitor couldn't see any WiFi networks. \(error?.description ?? "")")
-                } else {
-                    if self.ssid.isEmpty { self.ssid = names[0] }
-                    self.step = .wifi(names)
+                if names.isEmpty, attempt < 3 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        guard !self.cancelled else { return }
+                        self.loadNetworks(attempt: attempt + 1)
+                    }
+                    return
                 }
+                if !names.isEmpty, self.ssid.isEmpty { self.ssid = names[0] }
+                self.step = .wifi(names)
             }
         }
+    }
+
+    func rescanNetworks() {
+        step = .connecting
+        loadNetworks()
     }
 
     func provision() {
