@@ -65,11 +65,13 @@ def _lan_ips() -> list[str]:
     return sorted(set(ips))
 
 
-def _service_info(ips: list[str]):
-    from zeroconf import ServiceInfo
+def _hub_identity() -> tuple[str, bool]:
     with session() as s:
-        hub_id = get_setting(s, "hub_id", "wren")
-        claimed = s.query(User).count() > 0
+        return get_setting(s, "hub_id", "wren"), s.query(User).count() > 0
+
+
+def _service_info(ips: list[str], hub_id: str, claimed: bool):
+    from zeroconf import ServiceInfo
     return ServiceInfo(
         SERVICE, f"Wren-{hub_id}.{SERVICE}", addresses=[socket.inet_aton(ip) for ip in ips],
         port=settings.api_port,
@@ -88,7 +90,7 @@ async def advertise():
         return None
     zc = AsyncZeroconf()
     ips = _lan_ips()
-    await zc.async_register_service(_service_info(ips))
+    await zc.async_register_service(_service_info(ips, *_hub_identity()))
     asyncio.get_running_loop().create_task(_keep_address_current(zc, ips))
     return zc
 
@@ -101,7 +103,7 @@ async def _keep_address_current(zc, ips: list[str]) -> None:
         try:
             now = _lan_ips()
             if now and now != ips:
-                await zc.async_update_service(_service_info(now))
+                await zc.async_update_service(_service_info(now, *_hub_identity()))
                 log.info("Hub address changed; announced the new one")
                 ips = now
         except asyncio.CancelledError:
