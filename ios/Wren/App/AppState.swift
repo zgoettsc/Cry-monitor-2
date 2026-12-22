@@ -16,6 +16,9 @@ final class AppState {
     var rooms: [Room] = []
     var nodes: [MonitorNode] = []
     var errorMessage: String?
+    /// False while the hub can't be reached (for example away from home with
+    /// remote access off). The screens then show the last known rooms.
+    var hubReachable = true
     /// Set when a notification is tapped, so the app opens that room.
     var openRoomID: Int?
     /// Set by the alert's Listen button: open that room and start listening.
@@ -34,6 +37,7 @@ final class AppState {
         if googleEmail == nil {
             phase = .signedOut
         } else if client.isPaired {
+            loadSnapshot()
             phase = .ready
             await refresh()
         } else {
@@ -80,7 +84,7 @@ final class AppState {
         AudioService.shared.stopLive()
         GIDSignIn.sharedInstance.signOut()
         client.forget()
-        user = nil; hub = nil; rooms = []; nodes = []; googleEmail = nil
+        user = nil; hub = nil; rooms = []; nodes = []; googleEmail = nil; clearSnapshot()
         phase = .signedOut
     }
 
@@ -110,6 +114,7 @@ final class AppState {
         AudioService.shared.stopLive()
         client.forget()
         user = nil; hub = nil; rooms = []; nodes = []
+        clearSnapshot()
         phase = .needHub
     }
 
@@ -122,6 +127,8 @@ final class AppState {
             let r = try await client.rooms()
             let n = try await client.nodes()
             user = u; hub = h; rooms = r; nodes = n
+            hubReachable = true
+            saveSnapshot()
             if let remote = h.remoteUrl, let url = URL(string: remote) { client.remoteURL = url }
             if let pushToken { await sendPushToken(pushToken) }
         } catch let e as HubError where e.status == 401 {
@@ -129,13 +136,41 @@ final class AppState {
             if let base = client.localURL ?? client.remoteURL, await pair(with: base, invite: nil) { return }
             unpair()
         } catch {
-            errorMessage = error.localizedDescription
+            // Not an error worth a pop-up when we can still show what we last knew.
+            hubReachable = false
+            if user == nil { errorMessage = error.localizedDescription }
         }
     }
 
+    // MARK: last known state
+
+    private struct Snapshot: Codable {
+        var user: User
+        var hub: HubInfo
+        var rooms: [Room]
+        var nodes: [MonitorNode]
+    }
+    private static let snapshotKey = "wren.lastKnownState"
+
+    private func saveSnapshot() {
+        guard let user, let hub else { return }
+        let snap = Snapshot(user: user, hub: hub, rooms: rooms, nodes: nodes)
+        if let data = try? JSONEncoder().encode(snap) { UserDefaults.standard.set(data, forKey: Self.snapshotKey) }
+    }
+
+    private func loadSnapshot() {
+        guard let data = UserDefaults.standard.data(forKey: Self.snapshotKey),
+              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+        user = snap.user; hub = snap.hub; rooms = snap.rooms; nodes = snap.nodes
+    }
+
+    private func clearSnapshot() { UserDefaults.standard.removeObject(forKey: Self.snapshotKey) }
+
     /// Light refresh for the home screen's live status.
     func refreshRooms() async {
-        guard phase == .ready, let r = try? await client.rooms() else { return }
+        guard phase == .ready else { return }
+        guard let r = try? await client.rooms() else { hubReachable = false; return }
+        if !hubReachable { await refresh(); return }
         if r != rooms { rooms = r }
     }
 
