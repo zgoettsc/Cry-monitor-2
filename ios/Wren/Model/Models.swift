@@ -11,6 +11,7 @@ struct HubInfo: Codable, Equatable {
     var claimed: Bool
     var remoteUrl: String?
     var classes: [String]
+    var hostname: String?
 }
 
 struct User: Codable, Equatable, Identifiable {

@@ -160,3 +160,13 @@ def test_crying_over_the_sound_machine_is_not_absorbed():
         i += burst + gap
     nov = _feed(fx, mix)
     assert max(nov[-20:]) > 8.0, max(nov[-20:])    # still stands well clear after 90 s of crying
+
+
+def test_hub_announces_every_address(monkeypatch, tmp_path):
+    """WiFi and cable can both be up; the announcement must carry both."""
+    import socket
+    from crymonitor import main
+    from crymonitor.db import init_db
+    init_db()
+    info = main._service_info(["192.168.1.20", "192.168.1.31"])
+    assert [socket.inet_ntoa(a) for a in info.addresses] == ["192.168.1.20", "192.168.1.31"]

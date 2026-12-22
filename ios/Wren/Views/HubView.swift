@@ -103,6 +103,16 @@ struct HubView: View {
                 Text("Alerts reach you anywhere either way. This is only needed to listen live or review sounds while you are out.")
             }
 
+            if system == nil && !state.hubReachable {
+                Section {
+                    Button("Try again") { Task { await state.refresh(); await load() } }
+                } header: {
+                    Text("System")
+                } footer: {
+                    Text("Can't reach your hub right now. Hub details and the software update appear here once it answers.")
+                }
+            }
+
             if let system {
                 Section("System") {
                     LabeledContent("Hub", value: "\(system.name) · v\(system.version)")

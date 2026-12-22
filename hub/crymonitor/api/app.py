@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -170,7 +171,8 @@ def create_app(pipeline=None) -> FastAPI:
         hub_id = ensure_hub_id(db)
         return {"id": hub_id, "name": get_setting(db, "hub_name", "Wren hub"), "version": VERSION,
                 "claimed": db.query(User).count() > 0,
-                "remote_url": get_setting(db, "remote_url"), "classes": list(CLASSES)}
+                "remote_url": get_setting(db, "remote_url"), "classes": list(CLASSES),
+                "hostname": socket.gethostname()}
 
     def add_label(db: Session, room_id: int, start: float, end: float, cls: str,
                   user: User, event_id: Optional[int] = None) -> Label:

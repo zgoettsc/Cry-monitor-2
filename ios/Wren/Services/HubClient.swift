@@ -23,6 +23,17 @@ final class HubClient {
         get { defaults.url(forKey: "hub.remote") }
         set { defaults.set(newValue, forKey: "hub.remote"); chosenBase = nil }
     }
+    /// A second home-network address for the same hub: the Pi's own name,
+    /// which keeps working if the hub's announced address goes stale.
+    var alternateURL: URL? {
+        get { defaults.url(forKey: "hub.alternate") ?? URL(string: "http://wren.local:8000") }
+        set { defaults.set(newValue, forKey: "hub.alternate"); chosenBase = nil }
+    }
+    /// The paired hub's id, so a different hub that happens to answer is never used.
+    var hubID: String? {
+        get { defaults.string(forKey: "hub.id") }
+        set { defaults.set(newValue, forKey: "hub.id") }
+    }
     var token: String? {
         get { Keychain.get("hub.token") }
         set { Keychain.set(newValue, for: "hub.token") }
@@ -37,7 +48,7 @@ final class HubClient {
 
     private let quick: URLSession = {
         let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 2
+        c.timeoutIntervalForRequest = 4
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
     }()
@@ -51,22 +62,46 @@ final class HubClient {
         token = nil
         localURL = nil
         remoteURL = nil
+        defaults.removeObject(forKey: "hub.alternate")
+        defaults.removeObject(forKey: "hub.id")
     }
 
     /// Pick the address that answers. Re-checked every minute or after a failure.
+    /// The home-network addresses are tried together, so one slow or stale
+    /// name does not hold up the other.
     func baseURL() async throws -> URL {
         if let chosenBase, Date().timeIntervalSince(chosenAt) < 60 { return chosenBase }
-        for candidate in [localURL, remoteURL].compactMap({ $0 }) {
-            var req = URLRequest(url: candidate.appendingPathComponent("hub"))
-            req.timeoutInterval = 2
-            if let (_, resp) = try? await quick.data(for: req),
-               (resp as? HTTPURLResponse)?.statusCode == 200 {
-                chosenBase = candidate
-                chosenAt = Date()
-                return candidate
+        var home: [URL] = []
+        for u in [localURL, alternateURL].compactMap({ $0 }) where !home.contains(u) { home.append(u) }
+        let found: URL? = await withTaskGroup(of: URL?.self) { group in
+            for u in home { group.addTask { await self.answers(u) ? u : nil } }
+            for await hit in group {
+                if let hit { group.cancelAll(); return hit }
             }
+            return nil
+        }
+        if let found {
+            chosenBase = found
+            chosenAt = Date()
+            return found
+        }
+        if let remoteURL, await answers(remoteURL) {
+            chosenBase = remoteURL
+            chosenAt = Date()
+            return remoteURL
         }
         throw HubError(status: 0, message: "Can't reach the hub. Check that it is plugged in and your phone is online.")
+    }
+
+    /// True when the paired hub (not some other one) answers at this address.
+    private func answers(_ candidate: URL) async -> Bool {
+        var req = URLRequest(url: candidate.appendingPathComponent("hub"))
+        req.timeoutInterval = 4
+        guard let (data, resp) = try? await quick.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return false }
+        guard let want = hubID else { return true }
+        guard let info = try? HubClient.decoder.decode(HubInfo.self, from: data) else { return false }
+        return info.id == want
     }
 
     private func makeRequest(base: URL, method: String, path: String, query: [String: String],
