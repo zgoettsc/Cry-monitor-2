@@ -183,6 +183,7 @@ struct SystemInfo: Codable, Equatable {
 
 struct Invite: Codable { var code: String }
 struct OKResponse: Codable { var ok: Bool? }
+struct DiagnosticsResponse: Codable { var text: String }
 struct TestPushResponse: Codable { var sent: Int }
 struct ReviewResponse: Codable { var event: SoundEvent; var label: SoundLabel }
 struct TrainResponse: Codable { var version: Int; var accuracy: Double?; var note: String? }

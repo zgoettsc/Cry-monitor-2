@@ -17,6 +17,8 @@ apt-get -o DPkg::Lock::Timeout=600 update -y
 apt-get -o DPkg::Lock::Timeout=600 install -y python3-venv python3-pip libsndfile1 curl ca-certificates
 
 id wren >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin wren
+# Lets the hub read its own log and the Pi's power flags for the app's diagnostics report.
+for g in systemd-journal video; do getent group "$g" >/dev/null && usermod -aG "$g" wren || true; done
 mkdir -p "$APP" "$DATA" /etc/wren
 chown -R wren:wren "$DATA"
 

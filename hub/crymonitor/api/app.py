@@ -558,6 +558,11 @@ def create_app(pipeline=None) -> FastAPI:
                 "audio_retention_hours": settings.audio_retention_hours,
                 "firmware_version": _fw_version()}
 
+    @app.get("/system/diagnostics")
+    def diagnostics_report(_: User = Depends(owner), db: Session = Depends(get_db)):
+        from .. import diagnostics
+        return {"text": diagnostics.build(db, pipeline)}
+
     @app.put("/system/apns")
     def apns(body: ApnsIn, _: User = Depends(owner)):
         pusher = getattr(pipeline, "pusher", None)

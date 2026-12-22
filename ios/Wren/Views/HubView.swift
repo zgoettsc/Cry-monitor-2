@@ -15,6 +15,7 @@ struct HubView: View {
     @State private var newRoomName = ""
     @Environment(\.dismiss) private var dismiss
 
+    @State private var copiedDiagnostics = false
     private var isOwner: Bool { state.user?.isOwner == true }
 
     var body: some View {
@@ -139,6 +140,18 @@ struct HubView: View {
                             }
                         }
                         .disabled(updating)
+
+                        Button {
+                            Task {
+                                await state.run {
+                                    let r: DiagnosticsResponse = try await HubClient.shared.call("GET", "system/diagnostics")
+                                    UIPasteboard.general.string = r.text
+                                    copiedDiagnostics = true
+                                }
+                            }
+                        } label: {
+                            Text(copiedDiagnostics ? "Copied. Paste it into your chat." : "Copy diagnostics")
+                        }
                     }
                 }
             }
