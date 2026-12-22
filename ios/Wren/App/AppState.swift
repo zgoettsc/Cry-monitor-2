@@ -19,6 +19,9 @@ final class AppState {
     /// False while the hub can't be reached (for example away from home with
     /// remote access off). The screens then show the last known rooms.
     var hubReachable = true
+    /// False until the first answer (or failure) from the hub this launch, so
+    /// saved rooms are never presented as live.
+    var hubChecked = false
     /// Set when a notification is tapped, so the app opens that room.
     var openRoomID: Int?
     /// Set by the alert's Listen button: open that room and start listening.
@@ -129,6 +132,7 @@ final class AppState {
             let n = try await client.nodes()
             user = u; hub = h; rooms = r; nodes = n
             hubReachable = true
+            hubChecked = true
             saveSnapshot()
             if let remote = h.remoteUrl, let url = URL(string: remote) { client.remoteURL = url }
             client.hubID = h.id
@@ -143,6 +147,7 @@ final class AppState {
         } catch {
             // Not an error worth a pop-up when we can still show what we last knew.
             hubReachable = false
+            hubChecked = true
             if user == nil { errorMessage = error.localizedDescription }
         }
     }

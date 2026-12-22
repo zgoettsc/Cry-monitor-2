@@ -100,6 +100,9 @@ struct HomeView: View {
 
     private var headlineText: (String, String) {
         let rooms = state.rooms
+        if !state.hubChecked && !rooms.isEmpty {
+            return ("Checking your hub…", "Showing your rooms as last seen until it answers.")
+        }
         if !state.hubReachable {
             return ("Can't reach your hub", rooms.isEmpty
                 ? "Your rooms and settings are safe on the hub. They'll be back when your phone can reach it."
