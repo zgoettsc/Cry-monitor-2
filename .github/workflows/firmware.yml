@@ -61,8 +61,12 @@ jobs:
           gh release view firmware-latest >/dev/null 2>&1 || \
             gh release create firmware-latest --title "Monitor firmware (latest)" --notes "Updated automatically by the Firmware workflow."
           gh release upload firmware-latest out/node.bin out/version.txt --clobber
+      # The installer page needs a Firebase key this repository does not have yet.
+      # The monitors' software is already published by the step above, so a
+      # failure here must not mark the whole build as failed.
       - name: Deploy the installer page
         if: github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
