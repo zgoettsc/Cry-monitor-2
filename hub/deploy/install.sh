@@ -12,6 +12,19 @@ TOKEN_FILE=/etc/wren/github_token      # only needed while the repo is private
 
 if [ "$(id -u)" -ne 0 ]; then echo "Run as root"; exit 1; fi
 
+# When the app starts an update, this script begins life inside the hub's own
+# service group. Restarting the hub at the end would then kill the update (and
+# any second update still in progress) halfway through. So move out first.
+if [ -z "${WREN_DETACHED:-}" ] && grep -q "wren-hub" /proc/self/cgroup 2>/dev/null \
+   && command -v systemd-run >/dev/null; then
+  exec systemd-run --quiet --collect --unit "wren-update-$(date +%s)" \
+       --setenv=WREN_DETACHED=1 /bin/bash /usr/local/bin/wren-update
+fi
+
+# One update at a time.
+exec 9>/run/wren-update.lock
+if ! flock -n 9; then echo "An update is already running."; exit 0; fi
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o DPkg::Lock::Timeout=600 update -y
 apt-get -o DPkg::Lock::Timeout=600 install -y python3-venv python3-pip libsndfile1 curl ca-certificates
@@ -35,13 +48,18 @@ elif [ -d "${WREN_SRC:-/opt/wren/src}/hub" ]; then
 else
   echo "Could not download the hub software and no local copy exists."; exit 1
 fi
-rm -rf "$APP/hub"
-cp -r "$TMP/src/hub" "$APP/hub"
 
 # ---- python environment ----
-[ -d "$APP/venv" ] || python3 -m venv "$APP/venv"
-"$APP/venv/bin/pip" install --upgrade pip
-"$APP/venv/bin/pip" install "$APP/hub"
+# Install from the fresh download first and only then replace the copy on disk,
+# so a failed or interrupted update leaves the working hub in place.
+[ -x "$APP/venv/bin/pip" ] || { rm -rf "$APP/venv"; python3 -m venv "$APP/venv"; }
+"$APP/venv/bin/pip" install --upgrade pip || true
+"$APP/venv/bin/pip" install "$TMP/src/hub"
+CRYMON_DATA_DIR="$DATA" "$APP/venv/bin/python" -c "import crymonitor.main"      # refuse to restart into a broken install
+rm -rf "$APP/hub.new"
+cp -r "$TMP/src/hub" "$APP/hub.new"
+rm -rf "$APP/hub"
+mv "$APP/hub.new" "$APP/hub"
 "$APP/venv/bin/pip" install "ai-edge-litert>=1.0" || echo "Sound-model runtime not available for this Python; events will be logged without a class until it is."
 sudo -u wren CRYMON_DATA_DIR="$DATA" "$APP/venv/bin/wren-fetch-model" || echo "Model download failed; will retry on next update"
 
