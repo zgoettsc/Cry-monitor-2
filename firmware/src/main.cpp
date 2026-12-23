@@ -11,6 +11,7 @@
 //
 // To move it to a different WiFi: hold the BOOT button for 5 seconds.
 
+#include <Preferences.h>
 #include <Arduino.h>
 #include <AsyncUDP.h>
 #include <ESPmDNS.h>
@@ -38,11 +39,17 @@ static const int CHUNK_MS = 30;                      // 480 samples -> 984-byte 
 static const int kSamplesPerChunk = SAMPLE_RATE * CHUNK_MS / 1000;
 static const uint32_t AUDIO_MAGIC = 0x43524D32;      // "CRM2"
 static const uint32_t HEARTBEAT_MAGIC = AUDIO_MAGIC ^ 0x80000000;
+static const uint32_t ACK_MAGIC = AUDIO_MAGIC ^ 0x40000000;       // the hub's answer to a check-in
+// A room must never go unheard without the monitor noticing. The hub answers
+// every check-in; when the answers stop, reconnect and look for the hub again.
+static const uint32_t ACK_LOST_MS = 20000;           // 4 missed answers
+static const uint32_t ACK_FIRST_MS = 60000;          // found a hub that has never answered
+static const int ACK_TRIES_BEFORE_RESTART = 3;
 static const uint32_t HEARTBEAT_MS = 5000;
 static const uint32_t I2S_WATCHDOG_MS = 30000;
 static const uint32_t HUB_RECHECK_MS = 10UL * 60UL * 1000UL;
 static const uint32_t OTA_FIRST_CHECK_MS = 45UL * 1000UL;
-static const uint32_t OTA_CHECK_MS = 6UL * 60UL * 60UL * 1000UL;
+static const uint32_t OTA_CHECK_MS = 60UL * 60UL * 1000UL;
 static const char* PROV_POP = "wren-setup";          // proof-of-possession used by the app
 
 struct __attribute__((packed)) AudioHeader {
@@ -75,6 +82,26 @@ static uint32_t g_last_read_ms = 0, g_last_heartbeat_ms = 0, g_last_hub_check_ms
 static uint32_t g_last_ota_ms = 0;
 static bool g_ota_checked_once = false;
 static uint32_t g_button_down_ms = 0;
+static volatile uint32_t g_last_ack_ms = 0;      // when the hub last answered
+static volatile bool g_acked = false;            // the hub has answered since we last found it
+static volatile bool g_ever_acked = false;       // ... or at any time since power-up
+static volatile uint32_t g_ack_from = 0;         // address the answer came from
+static uint32_t g_hub_found_ms = 0;
+static int g_ack_tries = 0;
+static uint32_t g_wifi_down_since = 0;
+static uint32_t g_saved_hub = 0;                 // last address the hub answered from (kept across power cuts)
+static int g_find_fails = 0;
+// Survives a restart (not a power cut): how many times in a row this monitor
+// has restarted itself because nobody answered. Stops it restarting for ever
+// when the hub really is switched off.
+RTC_NOINIT_ATTR static uint32_t rtc_magic;
+RTC_NOINIT_ATTR static uint32_t rtc_unheard_restarts;
+
+static void restart_unheard() {
+  rtc_unheard_restarts++;
+  delay(100);
+  ESP.restart();
+}
 
 static uint32_t fnv1a(const char* s) {
   uint32_t h = 0x811c9dc5;
@@ -168,6 +195,10 @@ static void on_wifi_event(arduino_event_t* e) {
 static void forget_wifi_and_restart() {
   Serial.println("Forgetting WiFi; restarting into setup mode.");
   wifi_prov_mgr_reset_provisioning();
+  {
+    Preferences prefs;                 // a new home means a new hub
+    if (prefs.begin("wren", false)) { prefs.remove("hub"); prefs.end(); }
+  }
   delay(300);
   ESP.restart();
 }
@@ -182,6 +213,9 @@ static bool find_hub() {
   String udp = MDNS.txt(0, "udp");
   g_hub_udp_port = udp.length() ? (uint16_t)udp.toInt() : 5005;
   g_hub_found = true;
+  g_hub_found_ms = millis();
+  g_last_ack_ms = g_hub_found_ms;
+  g_acked = false;
   Serial.printf("Hub at %s (api %u, audio %u)\n", g_hub_ip.toString().c_str(), g_hub_api_port, g_hub_udp_port);
   return true;
 }
@@ -214,6 +248,8 @@ static void check_for_update() {
     Serial.printf("Update failed: %s\n", httpUpdate.getLastErrorString().c_str());
     i2s_init();
   }
+  g_last_ack_ms = millis();
+  g_last_read_ms = millis();
 }
 
 // ---------- packets ----------
@@ -241,6 +277,56 @@ static void send_audio(const int16_t* samples, size_t n) {
   g_udp.writeTo(packet, sizeof(AudioHeader) + n * sizeof(int16_t), g_hub_ip, g_hub_udp_port);
 }
 
+// ---------- is the hub hearing us? ----------
+
+static void on_hub_packet(AsyncUDPPacket& p) {
+  uint32_t magic = 0;
+  if (p.length() < sizeof(magic)) return;
+  memcpy(&magic, p.data(), sizeof(magic));
+  if (magic != ACK_MAGIC) return;
+  g_ack_from = (uint32_t)p.remoteIP();
+  g_last_ack_ms = millis();
+  g_acked = true;
+  g_ever_acked = true;
+}
+
+// Called from loop(). Returns true when it has just started a reconnect.
+static bool check_hub_is_hearing(uint32_t now) {
+  if (g_acked) {
+    g_ack_tries = 0;
+    rtc_unheard_restarts = 0;
+    // The hub answers from the address it prefers (its cable). Use that one.
+    uint32_t from = g_ack_from;
+    if (from != 0 && from != (uint32_t)g_hub_ip) {
+      g_hub_ip = IPAddress(from);
+      Serial.printf("Hub answers from %s; using that address\n", g_hub_ip.toString().c_str());
+    }
+    if ((uint32_t)g_hub_ip != g_saved_hub) {       // remember it for when looking the hub up fails
+      g_saved_hub = (uint32_t)g_hub_ip;
+      Preferences prefs;
+      if (prefs.begin("wren", false)) { prefs.putUInt("hub", g_saved_hub); prefs.end(); }
+    }
+    // Signed difference: an answer can land on another task after "now" was read.
+    if ((int32_t)(now - g_last_ack_ms) < (int32_t)ACK_LOST_MS) return false;
+  } else {
+    // Never answered since we found it. Only act if this hub is known to
+    // answer (it has before); an older hub that never answers is left alone.
+    if (!g_ever_acked || (int32_t)(now - g_hub_found_ms) < (int32_t)ACK_FIRST_MS) return false;
+  }
+  g_ack_tries++;
+  Serial.printf("The hub has stopped answering (try %d)\n", g_ack_tries);
+  if (g_ack_tries > ACK_TRIES_BEFORE_RESTART) {
+    Serial.println("Still unheard; restarting.");
+    restart_unheard();
+  }
+  // A WiFi link can go stale while still looking connected. Drop it and join
+  // again, then look the hub up afresh.
+  g_hub_found = false;
+  g_acked = false;
+  WiFi.reconnect();
+  return true;
+}
+
 // ---------- main ----------
 
 void setup() {
@@ -263,6 +349,15 @@ void setup() {
   snprintf(ble_name, sizeof(ble_name), "WREN_%02X%02X%02X", mac[3], mac[4], mac[5]);
   Serial.printf("\nWren monitor %s, firmware %s\n", g_node_id, FW_VERSION);
 
+  if (rtc_magic != 0x57524E31) { rtc_magic = 0x57524E31; rtc_unheard_restarts = 0; }
+  {
+    Preferences prefs;
+    if (prefs.begin("wren", true)) { g_saved_hub = prefs.getUInt("hub", 0); prefs.end(); }
+  }
+  // A hub that has answered before is expected to answer again, unless this
+  // monitor has already restarted twice running without hearing from it.
+  g_ever_acked = g_saved_hub != 0 && rtc_unheard_restarts < 2;
+  g_udp.onPacket(on_hub_packet);
   WiFi.onEvent(on_wifi_event);
   // If WiFi details are already stored this simply connects; otherwise it
   // opens Bluetooth setup and waits for the app.
@@ -289,16 +384,35 @@ void loop() {
   }
 
   if (!g_wifi_up) {            // not set up yet, or router is down: wait quietly
+    // ...but a monitor that was working and has now been off WiFi for three
+    // minutes starts afresh once, in case its radio is stuck.
+    if (g_wifi_down_since == 0) g_wifi_down_since = now ? now : 1;
+    if (g_ever_acked && !g_prov_active && now - g_wifi_down_since > 180000UL) restart_unheard();
     g_hub_found = false;
     delay(200);
     g_last_read_ms = millis();
     return;
   }
 
+  g_wifi_down_since = 0;
+
   if (!g_hub_found) {
     static bool mdns_started = false;
     if (!mdns_started) mdns_started = MDNS.begin(g_node_id);
-    if (!find_hub()) { delay(2000); g_last_read_ms = millis(); return; }
+    if (find_hub()) {
+      g_find_fails = 0;
+    } else if (++g_find_fails >= 3 && g_saved_hub != 0) {
+      // Looking the hub up is failing, but we know where it last answered from.
+      g_find_fails = 0;
+      g_hub_ip = IPAddress(g_saved_hub);
+      g_hub_found = true;
+      g_hub_found_ms = millis();
+      g_last_ack_ms = g_hub_found_ms;
+      g_acked = false;
+      Serial.printf("Could not look the hub up; trying its last address %s\n", g_hub_ip.toString().c_str());
+    } else {
+      delay(2000); g_last_read_ms = millis(); return;
+    }
     g_last_hub_check_ms = now;
     i2s_zero_dma_buffer(I2S_NUM_0);
   }
@@ -314,7 +428,11 @@ void loop() {
     send_heartbeat();
     g_last_heartbeat_ms = now;
   }
-  if (now - g_last_hub_check_ms > HUB_RECHECK_MS) {   // hub may have changed address
+  if (check_hub_is_hearing(millis())) { g_last_read_ms = millis(); return; }
+  // Look the hub up again from time to time only while it has never answered
+  // (an older hub). Once it answers, the answers themselves say where it is,
+  // and swapping a working address for a looked-up one has cost rooms hours.
+  if (!g_acked && now - g_last_hub_check_ms > HUB_RECHECK_MS) {
     find_hub();
     g_last_hub_check_ms = now;
   }

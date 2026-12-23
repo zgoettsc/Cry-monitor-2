@@ -92,20 +92,35 @@ chown -R wren:wren "$DATA"
 install -m 0755 "$TMP/src/hub/deploy/install.sh" /usr/local/bin/wren-update
 cat > /usr/local/bin/wren-remote <<'SH'
 #!/usr/bin/env bash
-# wren-remote <cloudflare tunnel token> : turn on away-from-home access.
+# wren-remote : turn on away-from-home access. The Cloudflare tunnel token is
+# read from standard input so it never appears in a command line or a log.
 set -euo pipefail
+TOKEN="${1:-}"
+if [ -z "$TOKEN" ]; then read -r TOKEN; fi
+[ -n "$TOKEN" ] || { echo "No tunnel token given" >&2; exit 2; }
 if ! command -v cloudflared >/dev/null; then
   curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(dpkg --print-architecture).deb" -o /tmp/cloudflared.deb
   dpkg -i /tmp/cloudflared.deb
 fi
 cloudflared service uninstall >/dev/null 2>&1 || true
-cloudflared service install "$1"
+cloudflared service install "$TOKEN" >/dev/null 2>&1
 SH
 chmod 0755 /usr/local/bin/wren-remote
 cat > /etc/sudoers.d/wren <<'SU'
 wren ALL=(root) NOPASSWD: /usr/local/bin/wren-update, /usr/local/bin/wren-remote
 SU
 chmod 0440 /etc/sudoers.d/wren
+
+# ---- network: a cabled hub with WiFi also up ----
+# With both on the same home network, Linux by default answers "who has this
+# address?" on either one, so a monitor can end up sending a room's audio to
+# the hub's WiFi side even when it was given the cabled address. Answer only on
+# the interface that owns the address.
+cat > /etc/sysctl.d/90-wren.conf <<'SYS'
+net.ipv4.conf.all.arp_ignore = 1
+net.ipv4.conf.all.arp_announce = 2
+SYS
+sysctl -q -p /etc/sysctl.d/90-wren.conf || true
 
 # ---- service ----
 cat > /etc/systemd/system/wren-hub.service <<UNIT

@@ -8,6 +8,7 @@ from __future__ import annotations
 import shutil
 import socket
 import statistics
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -20,10 +21,19 @@ from .db import Event, Label, Node, Room, TracePoint
 STARTED = time.time()
 
 
+# Sign-in tokens and keys (they all begin "eyJ") must never leave the hub in a
+# report that gets copied and pasted.
+_SECRET = re.compile(r"eyJ[A-Za-z0-9_\-+/=.]{16,}")
+
+
+def scrub(text: str) -> str:
+    return _SECRET.sub("[hidden]", text)
+
+
 def _run(cmd: list[str], limit: int = 6000) -> str:
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        text = (out.stdout or out.stderr).strip()
+        text = scrub((out.stdout or out.stderr).strip())
         return text[-limit:] if text else "(nothing)"
     except Exception as e:  # noqa: BLE001
         return f"(unavailable: {type(e).__name__})"
@@ -85,7 +95,10 @@ def build(db: Session, pipeline) -> str:
     rooms = {r.id: r for r in db.query(Room).all()}
     for n in db.query(Node).all():
         room = rooms.get(n.room_id).name if n.room_id in rooms else "unassigned"
-        add(f"  {n.id}  room {room}  fw {n.fw_version or '?'}  wifi {n.rssi} dBm  seen {_ago(n.last_seen, now)}")
+        up = getattr(pipeline, "_node_uptime", {}).get(n.id)
+        running = f"  running {up // 3600}h{up % 3600 // 60:02d}m" if up is not None else ""
+        add(f"  {n.id}  room {room}  fw {n.fw_version or '?'}  wifi {n.rssi} dBm  seen {_ago(n.last_seen, now)}"
+            f"  at {n.ip or '?'}{running}")
 
     for r in rooms.values():
         add("")
@@ -140,8 +153,8 @@ def build(db: Session, pipeline) -> str:
 
     add("")
     add("HUB LOG (latest)")
-    add(_run(["journalctl", "-u", "wren-hub", "-n", "80", "--no-pager", "-o", "short"]))
+    add(_run(["journalctl", "-u", "wren-hub", "-n", "120", "--no-pager", "-o", "short"]))
     add("")
     add("HUB LOG (end of the run before the last restart)")
     add(_run(["journalctl", "-u", "wren-hub", "-b", "-1", "-n", "40", "--no-pager", "-o", "short"], 3500))
-    return "\n".join(out)
+    return scrub("\n".join(out))
