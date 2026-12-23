@@ -20,8 +20,10 @@ from .audio.features import Baseline, FeatureExtractor
 from .audio.ring_buffer import RingBuffer
 from .audio.store import RollingAudioStore
 from .config import CLASSES, settings
-from .db import (Event, Node, PushDevice, Room, TracePoint, User, UserRoomPrefs, now_ts, session)
-from .detect.alerts import alert_probability_threshold, should_notify
+from .db import (Event, Node, PushDevice, Room, TracePoint, User, UserRoomPrefs, get_setting, now_ts,
+                 session)
+from .detect.alerts import (active_classes, alert_probability_threshold, local_time, merged_class_rules,
+                            should_notify)
 from .detect.classifier import Embedder, RoomClassifier
 from .protocol import AudioPacket, Heartbeat, fnv1a_32
 from .push.base import Alert, PushSender
@@ -36,7 +38,8 @@ SENS_STEPS = [round(alert_probability_threshold(s / 20), 3) for s in range(21)]
 
 
 GERUNDS = {"cry": "Crying", "scream": "Screaming", "whimper": "Whimpering", "talking": "Talking",
-           "moan": "Moaning", "breathing": "Loud breathing", "snore": "Snoring", "cough": "Coughing"}
+           "moan": "Moaning", "breathing": "Loud breathing", "snore": "Snoring", "cough": "Coughing",
+           "calling": "Calling out"}
 
 
 def alert_text(cls: str, seconds: float, repeat: bool) -> str:
@@ -58,6 +61,7 @@ class OpenEvent:
     peak_dbfs: float = -120.0
     peak_novelty: float = 0.0
     alert_seconds_at: dict = field(default_factory=lambda: {t: 0.0 for t in SENS_STEPS})
+    user_seconds: dict = field(default_factory=dict)   # user_id -> seconds that scored for that person's own rules
     sent: dict = field(default_factory=dict)        # user_id -> last push ts
     pushed: set = field(default_factory=set)        # users who have had a real alert for this event
     muted: set = field(default_factory=set)         # users who pressed "Not a cry"
@@ -91,6 +95,8 @@ class RoomState:
     last_audio_ts: float = 0.0      # when sound last arrived from this room's monitor
     silent_since: float = 0.0       # start of an unbroken run of exact-zero audio (0 = none)
     health_sent: set = field(default_factory=set)   # (user id, state, incident start) already notified
+    # user_id -> (probability bar, time zone, per-type rules), reloaded with the room
+    user_rules: dict = field(default_factory=dict)
 
 
 SILENT_AFTER_S = 10.0          # this long of exact-zero audio means the microphone is not delivering
@@ -141,6 +147,14 @@ class Pipeline:
                 st.alert_classes = tuple(room.alert_classes or ())
                 st.sensitivity, st.shadow = room.sensitivity, room.shadow_mode
                 st.clf.load_version(room.model_version)
+                rules = {}
+                for user in s.query(User).all():
+                    prefs = s.get(UserRoomPrefs, (user.id, room.id))
+                    sens = prefs.sensitivity if prefs and prefs.sensitivity is not None else room.sensitivity
+                    stored = get_setting(s, f"class_rules:{user.id}:{room.id}")
+                    rules[user.id] = (alert_probability_threshold(sens), user.timezone,
+                                      merged_class_rules(stored, room.alert_classes))
+                st.user_rules = rules
             live_ids = {r.id for r in s.query(Room.id).all()}
             for rid in list(self.rooms):
                 if rid not in live_ids:
@@ -327,10 +341,11 @@ class Pipeline:
                 ev.peak_dbfs = max(ev.peak_dbfs, f.dbfs)
                 ev.peak_novelty = max(ev.peak_novelty, f.novelty)
                 ev.cls = self._event_summary(ev)[0]
-                p_alert = float(sum(probs[CLASSES.index(c)] for c in st.alert_classes if c in CLASSES))
-                for t in SENS_STEPS:
-                    if p_alert >= t:
-                        ev.alert_seconds_at[t] += hop
+                # Each person has their own sound types, hours and confidence bar.
+                for uid, (bar, tz, rules) in st.user_rules.items():
+                    on = active_classes(rules, local_time(end_ts, tz))
+                    if on and float(sum(probs[CLASSES.index(c)] for c in on)) >= bar:
+                        ev.user_seconds[uid] = ev.user_seconds.get(uid, 0.0) + hop
                 self._consider_alerts(st, ev, end_ts)
             if end_ts - ev.last_active_ts >= CLOSE_GAP_S:
                 self._close_event(st, ev)
@@ -387,8 +402,11 @@ class Pipeline:
                     prefs = UserRoomPrefs(user_id=user.id, room_id=st.room_id)
                     s.add(prefs)
                     s.flush()
+                sens = prefs.sensitivity if prefs.sensitivity is not None else st.sensitivity
+                bar = round(alert_probability_threshold(sens), 3)
                 d = should_notify(prefs, room_sensitivity=st.sensitivity, shadow_mode=st.shadow,
-                                  alert_seconds_at=ev.alert_seconds_at, now=now, tz=user.timezone,
+                                  alert_seconds_at={bar: ev.user_seconds.get(user.id, 0.0)},
+                                  now=now, tz=user.timezone,
                                   last_sent=ev.sent.get(user.id))
                 if d.reason in ("too_short", "disabled", "already_sent"):
                     continue

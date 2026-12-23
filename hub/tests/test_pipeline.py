@@ -270,3 +270,43 @@ def test_old_audio_is_dropped_when_the_card_fills(hub, monkeypatch):
     assert store.prune(now) >= 1
     left = sorted(store.root.rglob("*.flac"))
     assert 0 < len(left) < 5 and left[-1] == files[-1]      # the newest audio survives
+
+
+def _set_rules(pipe, rules):
+    from crymonitor.db import set_setting
+    with session() as s:
+        set_setting(s, "class_rules:1:1", rules)
+        s.commit()
+    pipe.refresh()
+
+
+def test_each_sound_type_has_its_own_alert_hours(hub):
+    """The test clock reads 2:00 am in the user's time zone."""
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    rng = np.random.default_rng(11)
+    feed(pipe, clock, 1, sound_machine(60, rng))
+
+    # Crying set to alert only during the day: at 2 am it must stay silent.
+    _set_rules(pipe, {"cry": {"enabled": True, "start": "09:00", "end": "17:00"}})
+    ev = _hear(pipe, clock, pusher, rng, cry(20))
+    assert not ev.would_alert and pusher.sent == []
+
+    # Crying set to alert from bedtime to morning: at 2 am it alerts.
+    _set_rules(pipe, {"cry": {"enabled": True, "start": "19:00", "end": "07:00"}})
+    ev = _hear(pipe, clock, pusher, rng, cry(20))
+    assert ev.would_alert and len(pusher.sent) >= 1
+
+    # Switched off entirely: silent at any hour.
+    _set_rules(pipe, {"cry": {"enabled": False}})
+    ev = _hear(pipe, clock, pusher, rng, cry(20))
+    assert not ev.would_alert and pusher.sent == []
+
+
+def test_shouting_counts_as_calling_out_in_the_general_model():
+    from crymonitor.config import CLASSES
+    from crymonitor.detect.classifier import FallbackMapper
+    names = ["Speech", "Shout", "Children shouting", "Screaming", "Baby cry, infant cry", "White noise"]
+    m = FallbackMapper(names)
+    assert CLASSES[int(np.argmax(m.probs(np.array([0.2, 0.8, 0.1, 0.0, 0.0, 0.0]))))] == "calling"
+    assert CLASSES[int(np.argmax(m.probs(np.array([0.1, 0.1, 0.0, 0.9, 0.0, 0.0]))))] == "scream"

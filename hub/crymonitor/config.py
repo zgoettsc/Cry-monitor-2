@@ -13,14 +13,15 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.0.7"
+VERSION = "2.0.8"
 
 # Sound classes the model predicts. Order is the model's output order.
 CLASSES = (
     "cry", "scream", "whimper", "talking", "moan",
     "breathing", "snore", "cough", "background", "other",
+    "calling",          # a child calling out for someone; added last so older data keeps its order
 )
-DEFAULT_ALERT_CLASSES = ("cry", "scream")
+DEFAULT_ALERT_CLASSES = ("cry", "scream", "calling")
 
 
 class Settings(BaseSettings):

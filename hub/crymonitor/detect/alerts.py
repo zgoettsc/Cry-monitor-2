@@ -79,3 +79,42 @@ def should_notify(prefs: UserRoomPrefs, *, room_sensitivity: float, shadow_mode:
     if not in_schedule(prefs.schedules, local):
         return Decision(False, "outside_schedule")
     return Decision(True)
+
+
+# ---------- per-type rules: which sounds alert this person, and during which hours ----------
+
+def default_class_rules(room_alert_classes) -> dict:
+    from ..config import CLASSES, DEFAULT_ALERT_CLASSES
+    on = set(room_alert_classes or ()) | set(DEFAULT_ALERT_CLASSES)
+    return {c: {"enabled": c in on, "start": None, "end": None}
+            for c in CLASSES if c not in ("background", "other")}
+
+
+def merged_class_rules(stored: Optional[dict], room_alert_classes) -> dict:
+    """Stored choices over the defaults. start/end are "HH:MM" or None for all day."""
+    rules = default_class_rules(room_alert_classes)
+    for cls, r in (stored or {}).items():
+        if cls in rules and isinstance(r, dict):
+            rules[cls] = {"enabled": bool(r.get("enabled", False)),
+                          "start": r.get("start") or None, "end": r.get("end") or None}
+    return rules
+
+
+def active_classes(rules: dict, when: dt.datetime) -> tuple[str, ...]:
+    """The sound types that alert at this local time."""
+    out = []
+    for cls, r in rules.items():
+        if not r.get("enabled"):
+            continue
+        if r.get("start") and r.get("end"):
+            if not in_schedule([{"start": r["start"], "end": r["end"]}], when):
+                continue
+        out.append(cls)
+    return tuple(out)
+
+
+def local_time(now: float, tz: str) -> dt.datetime:
+    try:
+        return dt.datetime.fromtimestamp(now, ZoneInfo(tz))
+    except Exception:  # noqa: BLE001
+        return dt.datetime.fromtimestamp(now, dt.timezone.utc)

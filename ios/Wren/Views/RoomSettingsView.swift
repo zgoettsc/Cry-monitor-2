@@ -43,6 +43,20 @@ struct RoomSettingsView: View {
                     Text("Higher sensitivity alerts when Wren is less sure. Each person sets their own.")
                 }
 
+                if prefs.wrappedValue.classRules != nil {
+                    Section {
+                        ForEach(SoundClass.all.filter { prefs.wrappedValue.classRules?[$0] != nil }, id: \.self) { cls in
+                            ClassRuleEditor(cls: cls, rule: Binding(
+                                get: { prefs.wrappedValue.classRules?[cls] ?? ClassRule(enabled: false) },
+                                set: { prefs.wrappedValue.classRules?[cls] = $0 }))
+                        }
+                    } header: {
+                        Text("What alerts me, and when")
+                    } footer: {
+                        Text("Switch a sound on to be alerted for it. Set hours to limit it, for example talking only from bedtime to morning. Each person sets their own.")
+                    }
+                }
+
                 Section {
                     if prefs.wrappedValue.schedules.isEmpty {
                         Text("Always on").foregroundStyle(.secondary)
@@ -72,27 +86,8 @@ struct RoomSettingsView: View {
             if isOwner {
                 Section {
                     Toggle("Learning mode (no alerts)", isOn: $shadow)
-                    FlowLayout(spacing: 8) {
-                        ForEach(SoundClass.all.filter { $0 != "background" && $0 != "other" }, id: \.self) { cls in
-                            let on = alertClasses.contains(cls)
-                            Button {
-                                if on { alertClasses.remove(cls) } else { alertClasses.insert(cls) }
-                            } label: {
-                                Text(SoundClass.title(cls))
-                                    .font(.system(size: 15, weight: on ? .bold : .semibold))
-                                    .foregroundStyle(on ? Color.white : Theme.soft)
-                                    .padding(.horizontal, 16)
-                                    .frame(minHeight: 44)
-                                    .background(on ? Theme.alertBg : Theme.raised, in: Capsule())
-                                    .overlay(Capsule().stroke(on ? Theme.alertLine : Color.clear, lineWidth: 1.5))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(on ? .isSelected : [])
-                        }
-                    }
-                    .padding(.vertical, 6)
                 } header: {
-                    Text("Room: what counts as an alert")
+                    Text("Room: learning mode")
                 } footer: {
                     Text("In learning mode Wren records what it would have alerted on, so you can check it before trusting it. Everything else is still logged on the graph.")
                 }
@@ -253,13 +248,19 @@ struct RoomSettingsView: View {
             "schedules": p.schedules.map { ["days": $0.days, "start": $0.start, "end": $0.end] as [String: Any] },
         ]
         if let s = p.sensitivity { body["sensitivity"] = s }
+        if let rules = p.classRules {
+            body["class_rules"] = rules.mapValues { r -> [String: Any] in
+                var d: [String: Any] = ["enabled": r.enabled]
+                if let start = r.start, let end = r.end { d["start"] = start; d["end"] = end }
+                return d
+            }
+        }
         await state.run {
             let _: AlertPrefs = try await HubClient.shared.call("PUT", "rooms/\(room.id)/prefs", body: body)
         }
         if isOwner {
             let trimmed = name.trimmingCharacters(in: .whitespaces)
             let roomBody: [String: Any] = ["name": trimmed.isEmpty ? room.name : trimmed, "shadow_mode": shadow,
-                                           "alert_classes": SoundClass.all.filter { alertClasses.contains($0) },
                                            "sensitivity": roomSensitivity]
             await state.run {
                 let _: Room = try await HubClient.shared.call("PATCH", "rooms/\(room.id)", body: roomBody)
@@ -311,6 +312,61 @@ struct ScheduleEditor: View {
             set: { date in
                 let c = Calendar.current.dateComponents([.hour, .minute], from: date)
                 schedule[keyPath: key] = String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
+            })
+    }
+}
+
+
+/// One sound type: alert on it or not, all day or between two times.
+struct ClassRuleEditor: View {
+    let cls: String
+    @Binding var rule: ClassRule
+
+    private var limited: Bool { rule.start != nil && rule.end != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $rule.enabled) {
+                HStack(spacing: 10) {
+                    Circle().fill(SoundClass.color(cls)).frame(width: 12, height: 12)
+                    Text(SoundClass.title(cls))
+                }
+            }
+            if rule.enabled {
+                Picker("Hours", selection: Binding(
+                    get: { limited },
+                    set: { on in
+                        rule.start = on ? (rule.start ?? "19:00") : nil
+                        rule.end = on ? (rule.end ?? "07:00") : nil
+                    })) {
+                    Text("All day").tag(false)
+                    Text("Set hours").tag(true)
+                }
+                .pickerStyle(.segmented)
+                if limited {
+                    HStack {
+                        DatePicker("From", selection: time(\.start), displayedComponents: .hourAndMinute)
+                        DatePicker("to", selection: time(\.end), displayedComponents: .hourAndMinute)
+                    }
+                    .font(.footnote)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func time(_ key: WritableKeyPath<ClassRule, String?>) -> Binding<Date> {
+        Binding(
+            get: {
+                let parts = (rule[keyPath: key] ?? "00:00").split(separator: ":").compactMap { Int($0) }
+                var c = DateComponents()
+                c.hour = parts.first ?? 0
+                c.minute = parts.count > 1 ? parts[1] : 0
+                return Calendar.current.date(from: c) ?? Date()
+            },
+            set: { date in
+                let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+                rule[keyPath: key] = String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
             })
     }
 }

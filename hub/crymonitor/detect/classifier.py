@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 # YAMNet display names -> our classes (used only before a room has a head).
 FALLBACK_GROUPS: dict[str, tuple[str, ...]] = {
     "cry": ("Baby cry, infant cry", "Crying, sobbing", "Wail, moan"),
-    "scream": ("Screaming", "Shout", "Yell", "Children shouting", "Bellow"),
+    "scream": ("Screaming",),
+    "calling": ("Shout", "Yell", "Children shouting", "Bellow"),
     "whimper": ("Whimper",),
     "talking": ("Speech", "Child speech, kid speaking", "Babbling", "Conversation",
                 "Narration, monologue", "Child singing", "Singing", "Laughter",
@@ -207,6 +208,8 @@ class RoomClassifier:
             return p, None
         emb, scores = self.embedder.run(waveform)
         general = self._fallback.probs(scores)
-        if self.head is not None:
+        # A model trained before a sound type was added cannot be lined up with
+        # today's types; fall back to the general model until the room retrains.
+        if self.head is not None and self.head.classes == CLASSES:
             return with_safety_net(self.head, self.head.probs(emb), general), emb
         return general, emb

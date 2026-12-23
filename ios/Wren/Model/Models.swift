@@ -154,6 +154,14 @@ struct AlertPrefs: Codable, Equatable {
     var schedules: [Schedule]
     var realertMinutes: Int
     var snoozeUntil: Double
+    /// Per sound type: does it alert me, and during which hours. Hubs before 2.0.8 send none.
+    var classRules: [String: ClassRule]?
+}
+
+struct ClassRule: Codable, Equatable {
+    var enabled: Bool
+    var start: String?     // "19:00"; nil with `end` nil means all day
+    var end: String?
 }
 
 struct ModelMetrics: Codable, Equatable {
@@ -199,12 +207,13 @@ struct TrainResponse: Codable { var version: Int; var accuracy: Double?; var not
 
 /// How each kind of sound is named and coloured across the app.
 enum SoundClass {
-    static let all = ["cry", "scream", "whimper", "talking", "moan", "breathing", "snore", "cough", "background", "other"]
+    static let all = ["cry", "scream", "calling", "whimper", "talking", "moan", "breathing", "snore", "cough", "background", "other"]
 
     static func title(_ cls: String) -> String {
         switch cls {
         case "cry": return "Cry"
         case "scream": return "Scream"
+        case "calling": return "Calling out"
         case "whimper": return "Whimper"
         case "talking": return "Talking"
         case "moan": return "Moan"
@@ -220,6 +229,7 @@ enum SoundClass {
         switch cls {
         case "cry": return Color(hex: 0xFF8A7A)
         case "scream": return Color(hex: 0xFF6FA3)
+        case "calling": return Color(hex: 0xFFA94D)
         case "whimper": return Color(hex: 0xF2C14E)
         case "talking": return Color(hex: 0x7FB2FF)
         case "moan": return Color(hex: 0xC39BFF)
@@ -236,6 +246,7 @@ enum SoundClass {
         switch cls {
         case "cry": return "Crying"
         case "scream": return "Screaming"
+        case "calling": return "Calling out"
         case "whimper": return "Whimpering"
         case "talking": return "Talking"
         case "moan": return "Moaning"
