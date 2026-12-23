@@ -140,6 +140,11 @@ def test_full_flow(api):
 
     sysinfo = c.get("/system", headers=h).json()
     assert sysinfo["push_configured"] and sysinfo["model_ready"]
+    assert c.get("/rooms", headers=h).json()[0]["health"] in ("ok", "offline", "silent")
+    assert c.get("/me/settings", headers=h).json() == {"health_alert_minutes": 30}
+    assert c.put("/me/settings", json={"health_alert_minutes": 5}, headers=h).status_code == 200
+    assert c.get("/me/settings", headers=h).json() == {"health_alert_minutes": 5}
+    assert sysinfo["started_at"] > 0
     report = c.get("/system/diagnostics", headers=h).json()["text"]
     assert "WREN DIAGNOSTICS" in report and "ROOM " in report and "your tags:" in report
     assert "@x.com" not in report                                    # no account details

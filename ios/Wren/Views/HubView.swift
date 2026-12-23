@@ -16,6 +16,8 @@ struct HubView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var copiedDiagnostics = false
+    @State private var updateResult: String?
+    @State private var healthMinutes = 30
     private var isOwner: Bool { state.user?.isOwner == true }
 
     var body: some View {
@@ -104,6 +106,30 @@ struct HubView: View {
                 Text("Alerts reach you anywhere either way. This is only needed to listen live or review sounds while you are out.")
             }
 
+            if system != nil {
+                Section {
+                    Picker("Tell me after", selection: $healthMinutes) {
+                        Text("5 minutes").tag(5)
+                        Text("15 minutes").tag(15)
+                        Text("30 minutes").tag(30)
+                        Text("60 minutes").tag(60)
+                        Text("Never").tag(0)
+                    }
+                    .onChange(of: healthMinutes) { _, minutes in
+                        Task {
+                            await state.run {
+                                let _: MySettings = try await HubClient.shared.call(
+                                    "PUT", "me/settings", body: ["health_alert_minutes": minutes])
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Monitor problems")
+                } footer: {
+                    Text("A notification when a monitor has been offline, or its microphone silent, for this long. The room is not being listened to during that time. The app shows the problem straight away either way.")
+                }
+            }
+
             if system == nil && !state.hubReachable {
                 Section {
                     Button("Try again") { Task { await state.refresh(); await load() } }
@@ -119,20 +145,23 @@ struct HubView: View {
                     LabeledContent("Hub", value: "\(system.name) · v\(system.version)")
                     LabeledContent("Sound model", value: system.modelReady ? "Ready" : "Not installed")
                     LabeledContent("Storage free", value: "\(Int(system.diskFreeGb)) of \(Int(system.diskTotalGb)) GB")
-                    LabeledContent("Audio kept for tagging", value: "\(system.audioRetentionHours) hours")
+                    LabeledContent("Audio kept for review",
+                                   value: system.audioRetentionHours >= 48
+                                       ? "Until storage is 80% full" : "\(system.audioRetentionHours) hours")
                     LabeledContent("Monitor software", value: system.firmwareVersion ?? "None on hub yet")
                     if isOwner {
                         Button {
                             updating = true
+                            updateResult = nil
                             Task {
+                                let before = system
                                 await state.run { let _: OKResponse = try await HubClient.shared.call("POST", "system/update") }
-                                try? await Task.sleep(for: .seconds(90))
-                                await load()
+                                updateResult = await waitForUpdate(from: before)
                                 updating = false
                             }
                         } label: {
                             HStack {
-                                Text(updating ? "Updating (about 2 minutes)…" : "Update hub software")
+                                Text(updating ? "Updating (about 2 minutes)…" : (updateResult ?? "Update hub software"))
                                 if updating {
                                     Spacer()
                                     ProgressView()
@@ -198,6 +227,27 @@ struct HubView: View {
             system = try await HubClient.shared.call("GET", "system")
             people = try await HubClient.shared.call("GET", "users")
         }
+        if let mine: MySettings = try? await HubClient.shared.call("GET", "me/settings") {
+            healthMinutes = mine.healthAlertMinutes
+        }
+    }
+
+    /// The hub restarts at the end of an update. Watch for the restarted hub
+    /// (or a new version) and say plainly what happened.
+    private func waitForUpdate(from before: SystemInfo?) async -> String {
+        for _ in 0..<60 {                                     // up to 5 minutes
+            try? await Task.sleep(for: .seconds(5))
+            guard let now: SystemInfo = try? await HubClient.shared.call("GET", "system") else { continue }
+            let restarted = now.startedAt != nil && now.startedAt != before?.startedAt
+            if now.version != before?.version || restarted {
+                system = now
+                await state.refresh()
+                return now.version == before?.version
+                    ? "Already up to date (v\(now.version))" : "Updated to v\(now.version)"
+            }
+        }
+        await load()
+        return "Update did not finish. Tap to try again."
     }
 }
 

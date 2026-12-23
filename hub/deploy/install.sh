@@ -41,6 +41,7 @@ if [ ! -f /etc/systemd/journald.conf.d/50-wren.conf ]; then
   printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/50-wren.conf
   systemctl restart systemd-journald || true
 fi
+journalctl --flush >/dev/null 2>&1 || true
 chown -R wren:wren "$DATA"
 
 # ---- fetch the code ----
@@ -119,6 +120,7 @@ Environment=CRYMON_DATA_DIR=$DATA
 ExecStart=$APP/venv/bin/wren-hub
 Restart=always
 RestartSec=3
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target

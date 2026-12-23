@@ -61,6 +61,13 @@ struct Room: Codable, Identifiable, Equatable {
     var active: ActiveSound?
     var lastEvent: LastSound?
     var recent: [Double]?           // last ~27 seconds of novelty, oldest first
+    var health: String?             // ok | no_monitor | offline | silent (hubs before 2.0.7 send none)
+    var healthSince: Double?
+
+    /// The monitor is connected but its microphone is delivering nothing.
+    var micSilent: Bool { health == "silent" }
+    /// Nobody is listening to this room right now, whatever the reason.
+    var deaf: Bool { !nodes.isEmpty && (!online || micSilent) }
 
     /// True when the sound in progress is one this room alerts on.
     var needsAttention: Bool {
@@ -178,12 +185,14 @@ struct SystemInfo: Codable, Equatable {
     var pushConfigured: Bool
     var modelReady: Bool
     var audioRetentionHours: Int
+    var startedAt: Double?
     var firmwareVersion: String?
 }
 
 struct Invite: Codable { var code: String }
 struct OKResponse: Codable { var ok: Bool? }
 struct DiagnosticsResponse: Codable { var text: String }
+struct MySettings: Codable { var healthAlertMinutes: Int }
 struct TestPushResponse: Codable { var sent: Int }
 struct ReviewResponse: Codable { var event: SoundEvent; var label: SoundLabel }
 struct TrainResponse: Codable { var version: Int; var accuracy: Double?; var note: String? }

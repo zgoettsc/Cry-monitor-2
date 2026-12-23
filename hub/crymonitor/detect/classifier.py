@@ -108,12 +108,25 @@ class FallbackMapper:
         return out / out.sum()
 
 
+# Sounds a parent must never miss. For these the general model always counts:
+# a room's own model may lower their score only once it has heard enough real
+# examples of them, on more than one night, to be trusted with that.
+GUARDED = ("cry", "scream")
+EARNED_WINDOWS = 30
+EARNED_NIGHTS = 2
+
+
 class Head:
     """Softmax regression over standardized embeddings."""
 
     def __init__(self, W: np.ndarray, b: np.ndarray, mu: np.ndarray, sd: np.ndarray,
-                 classes: tuple[str, ...] = CLASSES) -> None:
+                 classes: tuple[str, ...] = CLASSES, counts: Optional[np.ndarray] = None,
+                 nights: Optional[np.ndarray] = None) -> None:
         self.W, self.b, self.mu, self.sd, self.classes = W, b, mu, sd, tuple(classes)
+        n = len(self.classes)
+        # Training windows and distinct nights behind each class.
+        self.counts = np.zeros(n, dtype=int) if counts is None else np.asarray(counts, dtype=int)
+        self.nights = np.zeros(n, dtype=int) if nights is None else np.asarray(nights, dtype=int)
 
     def probs(self, emb: np.ndarray) -> np.ndarray:
         z = ((emb - self.mu) / self.sd) @ self.W + self.b
@@ -121,14 +134,46 @@ class Head:
         e = np.exp(z)
         return e / e.sum(axis=-1, keepdims=True)
 
+    def earned(self, cls: str) -> bool:
+        i = self.classes.index(cls)
+        return bool(self.counts[i] >= EARNED_WINDOWS and self.nights[i] >= EARNED_NIGHTS)
+
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(path, W=self.W, b=self.b, mu=self.mu, sd=self.sd, classes=np.array(self.classes))
+        np.savez(path, W=self.W, b=self.b, mu=self.mu, sd=self.sd, classes=np.array(self.classes),
+                 counts=self.counts, nights=self.nights)
 
     @classmethod
     def load(cls, path: Path) -> "Head":
         d = np.load(path, allow_pickle=False)
-        return cls(d["W"], d["b"], d["mu"], d["sd"], tuple(str(c) for c in d["classes"]))
+        return cls(d["W"], d["b"], d["mu"], d["sd"], tuple(str(c) for c in d["classes"]),
+                   d["counts"] if "counts" in d else None, d["nights"] if "nights" in d else None)
+
+
+def with_safety_net(head: Head, head_p: np.ndarray, general_p: np.ndarray) -> np.ndarray:
+    """Combine the room's model with the general one.
+
+    For cry and scream the result is never below the general model's score
+    until the room's model has earned the right to lower it; after that the
+    general score still carries 30% of the weight. Every other class comes
+    from the room's model, scaled into what is left.
+    """
+    out = np.array(head_p, dtype=np.float64)
+    guarded = [CLASSES.index(c) for c in GUARDED]
+    for c, i in zip(GUARDED, guarded):
+        if head.earned(c):
+            out[i] = 0.7 * head_p[i] + 0.3 * general_p[i]
+        else:
+            out[i] = max(head_p[i], general_p[i])
+    g = float(out[guarded].sum())
+    if g > 1.0:
+        out[guarded] /= g
+        g = 1.0
+    rest = [i for i in range(len(CLASSES)) if i not in guarded]
+    src = head_p[rest] if float(np.sum(head_p[rest])) > 1e-9 else general_p[rest]
+    total = float(np.sum(src))
+    out[rest] = (src / total) * (1.0 - g) if total > 1e-9 else (1.0 - g) / len(rest)
+    return out
 
 
 def head_path(room_id: int, version: int) -> Path:
@@ -161,6 +206,7 @@ class RoomClassifier:
             p[CLASSES.index("other")] = 1.0
             return p, None
         emb, scores = self.embedder.run(waveform)
+        general = self._fallback.probs(scores)
         if self.head is not None:
-            return self.head.probs(emb), emb
-        return self._fallback.probs(scores), emb
+            return with_safety_net(self.head, self.head.probs(emb), general), emb
+        return general, emb

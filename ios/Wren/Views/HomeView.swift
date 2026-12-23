@@ -115,11 +115,14 @@ struct HomeView: View {
             let how = TimeText.duration(Date().timeIntervalSince1970 - a.startTs)
             return (title, "\(first.name) has been \(SoundClass.gerund(a.cls).lowercased()) for \(how).")
         }
+        // A room nobody is listening to outranks anything a working room hears.
+        if let off = rooms.first(where: { $0.deaf }) {
+            return ("Check a monitor", off.micSilent
+                ? "\(off.name)'s microphone is sending no sound. This room is not being listened to."
+                : "\(off.name)'s monitor is offline. This room is not being listened to.")
+        }
         if let stirring = rooms.first(where: { $0.active != nil }), let a = stirring.active {
             return ("Something's stirring", "\(stirring.name): \(SoundClass.gerund(a.cls).lowercased()). Not an alert.")
-        }
-        if let off = rooms.first(where: { !$0.nodes.isEmpty && !$0.online }) {
-            return ("Check a monitor", "\(off.name)'s monitor is offline.")
         }
         if let last = rooms.compactMap({ $0.lastEvent?.endTs }).max() {
             return ("All quiet", "Nothing since \(TimeText.time(last)).")
@@ -205,6 +208,7 @@ struct RoomTile: View {
     private var headline: String {
         if room.nodes.isEmpty { return "Waiting" }
         if !room.online { return "Offline" }
+        if room.micSilent { return "Mic silent" }
         return room.active.map { SoundClass.gerund($0.cls) } ?? "Quiet"
     }
 
@@ -234,6 +238,7 @@ struct RoomTile: View {
     private var badge: StatusBadge {
         if room.nodes.isEmpty { return StatusBadge(text: "NO MONITOR", color: Theme.dim) }
         if !room.online { return StatusBadge(text: "OFFLINE", color: Theme.dim) }
+        if room.micSilent { return StatusBadge(text: "NO SOUND", color: Theme.amber, textColor: Theme.amber) }
         if room.shadowMode { return StatusBadge(text: "LEARNING", color: Theme.amber, textColor: Theme.amber) }
         return StatusBadge(text: "LISTENING", color: Theme.green)
     }

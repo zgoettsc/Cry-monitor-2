@@ -51,10 +51,15 @@ def fit_softmax(X: np.ndarray, y: np.ndarray, n_classes: int, l2: float = 1.0) -
     return res.x[: d * n_classes].reshape(d, n_classes), res.x[d * n_classes:]
 
 
-def _fit_head(X: np.ndarray, y: np.ndarray) -> Head:
+def _fit_head(X: np.ndarray, y: np.ndarray, groups: Optional[np.ndarray] = None) -> Head:
     mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
     W, b = fit_softmax((X - mu) / sd, y, len(CLASSES))
-    return Head(W, b, mu, sd)
+    counts = np.bincount(y, minlength=len(CLASSES))
+    nights = np.zeros(len(CLASSES), dtype=int)
+    if groups is not None:
+        for i in range(len(CLASSES)):
+            nights[i] = len(np.unique(groups[y == i]))
+    return Head(W, b, mu, sd, counts=counts, nights=nights)
 
 
 def grouped_metrics(X: np.ndarray, y: np.ndarray, groups: np.ndarray, alert_idx: list[int]) -> dict:
@@ -124,7 +129,7 @@ def train_room(room_id: int, embedder: Embedder) -> Optional[dict]:
         metrics["per_class"] = {CLASSES[i]: int(n) for i, n in enumerate(np.bincount(y, minlength=len(CLASSES))) if n}
         version = room.model_version + 1
         path = head_path(room_id, version)
-        _fit_head(X, y).save(path)
+        _fit_head(X, y, groups).save(path)
         s.add(ModelVersion(room_id=room_id, version=version, path=str(path),
                            n_labels=len(labels), metrics=metrics))
         for lab in labels:
