@@ -58,6 +58,18 @@ class MelBands:
         spec = np.abs(np.fft.rfft(samples[idx] * self._win, axis=1)) ** 2
         return 10.0 * np.log10(spec @ self._fb.T + 1e-12)
 
+    def heard_frames_db(self, samples: np.ndarray) -> np.ndarray:
+        """frames_db without the frames that are missing audio. A dropped
+        network packet is filled with exact zeros, which a real microphone
+        never produces, so a frame that is mostly zeros is a gap, not quiet."""
+        frames = self.frames_db(samples)
+        hop = self.n_fft // 2
+        if samples.size < self.n_fft:
+            samples = np.pad(samples, (0, self.n_fft - samples.size))
+        idx = np.arange(self.n_fft)[None, :] + hop * np.arange(frames.shape[0])[:, None]
+        missing = (samples[idx] == 0).mean(axis=1) > 0.5
+        return frames[~missing]
+
 
 def dbfs(samples: np.ndarray) -> float:
     if samples.size == 0:
@@ -72,6 +84,10 @@ class WindowFeatures:
     novelty: float            # dB above baseline in the voice bands (0 = nothing new)
     bands_db: np.ndarray      # mean band energies of this window
     flux: float               # window-to-window spectral change (dB); low = steady noise
+
+
+# A profile this low can only have been learned from zero-filled gaps.
+POISONED_DB = -100.0
 
 
 @dataclass
@@ -103,8 +119,12 @@ class Baseline:
         never absorbed, but a long steady or floor-raising sound is still adopted
         as background, unless `allow_adopt` is False (the event sounds like a
         voice, so it must never become background however long it lasts)."""
-        if self.bands_db is None:
+        if self.bands_db is None or float(np.mean(self.bands_db)) < POISONED_DB:
+            # Nothing learned yet, or a profile learned from dropped audio
+            # (silence) by an older version: start again from what is heard now.
             self.bands_db = bands_db.copy()
+            self._hist.clear()
+            self._calm.clear()
             return
         if self._adopt_raised_floor(bands_db, allow_adopt):
             return
@@ -187,7 +207,16 @@ class FeatureExtractor:
         return float(max(0.0, broad, narrow))
 
     def process(self, samples: np.ndarray, frozen: bool = False, allow_adopt: bool = True) -> WindowFeatures:
-        frames = self.mel.frames_db(samples)
+        all_frames = self.mel.frames_db(samples)
+        frames = self.mel.heard_frames_db(samples)
+        if frames.shape[0] * 2 < all_frames.shape[0]:
+            # Most of this window never arrived. Judge it by what did, but
+            # learn nothing from it and do not let it count as a change.
+            if frames.shape[0] == 0:
+                bands = self._prev if self._prev is not None else all_frames.mean(axis=0)
+                return WindowFeatures(dbfs=dbfs(samples), novelty=0.0, bands_db=bands, flux=0.0)
+            bands = frames.mean(axis=0)
+            return WindowFeatures(dbfs=dbfs(samples), novelty=self.novelty_of(bands), bands_db=bands, flux=0.0)
         bands = frames.mean(axis=0)
         # Window-to-window change. Steady noise barely moves; voices swing by several dB.
         flux = 0.0 if self._prev is None else float(np.mean(np.abs(bands - self._prev)))

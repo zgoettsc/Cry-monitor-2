@@ -169,3 +169,39 @@ def test_hub_announces_every_address():
     info = main._service_info(["192.168.1.20", "192.168.1.31"], "abc123", True)
     assert [socket.inet_ntoa(a) for a in info.addresses] == ["192.168.1.20", "192.168.1.31"]
     assert info.server == "wren-abc123.local."
+
+
+def _drop_packets(audio, rng, share, sr=16000):
+    """Zero out 100 ms chunks the way the hub fills packets lost on weak WiFi."""
+    out = audio.copy()
+    chunk = sr // 10
+    for i in range(0, out.size - chunk, chunk):
+        if rng.random() < share:
+            out[i:i + chunk] = 0
+    return out
+
+
+def test_dropped_audio_does_not_drag_the_profile_to_silence():
+    """Weak WiFi loses packets; the gaps are silence and must teach nothing."""
+    from crymonitor.audio.features import FeatureExtractor
+    from tests.conftest import sound_machine
+    rng = np.random.default_rng(5)
+    sr = 16000
+    fx = FeatureExtractor(sr)
+    _feed(fx, sound_machine(60, rng, level=0.03))
+    clean = float(fx.baseline.bands_db.mean())
+    nov = _feed(fx, _drop_packets(sound_machine(180, rng, level=0.03), rng, 0.3))
+    assert abs(float(fx.baseline.bands_db.mean()) - clean) < 3.0
+    assert max(nov[-60:]) < 4.0, max(nov[-60:])    # the machine itself still opens no events
+
+
+def test_profile_learned_from_silence_is_thrown_out():
+    """A hub that already learned silence (older version) recovers by itself."""
+    from crymonitor.audio.features import Baseline, FeatureExtractor
+    from tests.conftest import sound_machine
+    rng = np.random.default_rng(6)
+    sr = 16000
+    fx = FeatureExtractor(sr, Baseline(bands_db=np.full(32, -110.0)))
+    nov = _feed(fx, _drop_packets(sound_machine(90, rng, level=0.03), rng, 0.2))
+    assert float(fx.baseline.bands_db.mean()) > -90
+    assert max(nov[-40:]) < 4.0, max(nov[-40:])
