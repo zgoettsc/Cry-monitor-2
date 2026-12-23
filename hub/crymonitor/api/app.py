@@ -189,14 +189,18 @@ def create_app(pipeline=None) -> FastAPI:
                 path = settings.labeled_dir / str(room_id) / f"{lab.id}.flac"
                 save_flac(path, pcm, settings.sample_rate)
                 lab.audio_path = str(path)
-                # "That's just the sound machine" should take effect now, not after training.
-                if cls == "background":
-                    pipeline.set_background(room_id, pcm)
+        else:
+            pcm = None
         # Any event fully inside the tagged span is now reviewed.
         for ev in db.query(Event).filter(Event.room_id == room_id, Event.start_ts >= start - 0.5,
                                          Event.end_ts <= end + 0.5).all():
             ev.reviewed_correct = ev.cls == cls
         db.commit()
+        # "That's just the sound machine" should take effect now, not after training.
+        # Only after the commit above: the pipeline saves the profile through its
+        # own database connection, which would otherwise wait on this one forever.
+        if cls == "background" and pcm is not None and pcm.any():
+            pipeline.set_background(room_id, pcm)
         maybe_train(room_id)
         return lab
 

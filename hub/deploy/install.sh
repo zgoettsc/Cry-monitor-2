@@ -33,6 +33,14 @@ id wren >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nol
 # Lets the hub read its own log and the Pi's power flags for the app's diagnostics report.
 for g in systemd-journal video; do getent group "$g" >/dev/null && usermod -aG "$g" wren || true; done
 mkdir -p "$APP" "$DATA" /etc/wren
+
+# Keep the system log across restarts and power cuts (Raspberry Pi OS keeps it
+# in memory by default), so the cause of a crash is still there afterwards.
+mkdir -p /etc/systemd/journald.conf.d /var/log/journal
+if [ ! -f /etc/systemd/journald.conf.d/50-wren.conf ]; then
+  printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/50-wren.conf
+  systemctl restart systemd-journald || true
+fi
 chown -R wren:wren "$DATA"
 
 # ---- fetch the code ----
