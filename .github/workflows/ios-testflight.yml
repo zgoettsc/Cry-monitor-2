@@ -11,7 +11,7 @@ name: iOS TestFlight
 on:
   push:
     branches: [main]
-    paths: ['ios/**', '.github/workflows/ios-testflight.yml']
+    paths: ['ios/**', 'scripts/asc_prune_dev_certs.py', '.github/workflows/ios-testflight.yml']
   workflow_dispatch:
     inputs:
       marketing_version:
@@ -75,6 +75,21 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/asc"
           printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey.p8"
+
+      # Each build makes a new development certificate on a machine that is then
+      # thrown away. Apple caps how many an account may hold, so clear the old
+      # leftovers first. Only "Created via API" development certificates older
+      # than 20 minutes are touched; see the script for the exact rules.
+      - name: Clear leftover CI development certificates
+        continue-on-error: true
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -eu
+          python3 -m venv "$RUNNER_TEMP/ascvenv"
+          "$RUNNER_TEMP/ascvenv/bin/pip" install --quiet pyjwt cryptography
+          ASC_KEY_PATH="$RUNNER_TEMP/asc/AuthKey.p8" "$RUNNER_TEMP/ascvenv/bin/python" scripts/asc_prune_dev_certs.py | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Archive (Release, automatic signing)
         working-directory: ios
