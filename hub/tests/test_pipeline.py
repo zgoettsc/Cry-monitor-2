@@ -310,3 +310,15 @@ def test_shouting_counts_as_calling_out_in_the_general_model():
     m = FallbackMapper(names)
     assert CLASSES[int(np.argmax(m.probs(np.array([0.2, 0.8, 0.1, 0.0, 0.0, 0.0]))))] == "calling"
     assert CLASSES[int(np.argmax(m.probs(np.array([0.1, 0.1, 0.0, 0.9, 0.0, 0.0]))))] == "scream"
+
+
+def test_sounds_left_unfinished_by_a_power_cut_are_removed(hub):
+    pipe, clock, _ = hub
+    _setup(pipe)
+    with session() as s:
+        s.add(Event(room_id=1, start_ts=clock.t - 100, end_ts=clock.t - 98))                 # never closed
+        s.add(Event(room_id=1, start_ts=clock.t - 50, end_ts=clock.t - 40, cls="cough",
+                    confidence=0.7, peak_novelty=12.0))                                     # a real one
+        s.commit()
+    assert pipe.drop_unfinished_events() == 1
+    assert [e.cls for e in _events()] == ["cough"]

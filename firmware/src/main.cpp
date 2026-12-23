@@ -248,6 +248,13 @@ void setup() {
   delay(300);
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
 
+  // This runs in a bedroom at night. The board's multicolour light is on pin
+  // 48 or 38 depending on the board revision and can power up showing a stray
+  // colour; switch it off on both. (The small power light is wired straight to
+  // the supply and cannot be switched from here.)
+  neopixelWrite(48, 0, 0, 0);
+  neopixelWrite(38, 0, 0, 0);
+
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   snprintf(g_node_id, sizeof(g_node_id), "wren-%02x%02x%02x", mac[3], mac[4], mac[5]);
