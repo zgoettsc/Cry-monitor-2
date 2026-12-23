@@ -104,6 +104,13 @@ def build(db: Session, pipeline) -> str:
                 add(f"  profile in use now: mean {float(live.mean()):.0f} dB")
         pts = db.query(TracePoint).filter(TracePoint.room_id == r.id, TracePoint.ts >= now - 600).all()
         if pts:
+            fresh = [p for p in pts if p.ts >= now - 30]
+            if fresh:
+                add(f"  right now (30 s): level {_pct([p.dbfs for p in fresh], .5):.0f} dBFS, "
+                    f"above profile {_pct([p.novelty for p in fresh], .5):.1f} dB"
+                    + ("  << MICROPHONE SILENT: check its wiring" if max(p.dbfs for p in fresh) <= -110 else ""))
+            else:
+                add("  right now (30 s): no audio arriving")
             nov = [p.novelty for p in pts]
             lvl = [p.dbfs for p in pts]
             add(f"  last 10 min: {len(pts)} points, above profile median {_pct(nov, .5):.1f} "

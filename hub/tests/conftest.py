@@ -90,7 +90,9 @@ class Clock:
 def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     settings.ensure_dirs()
-    dbmod.init_db("sqlite://")
+    # A real database file, as on the hub: an in-memory one shares a single
+    # connection and so can never show two writers blocking each other.
+    dbmod.init_db(f"sqlite:///{tmp_path / 'hub.db'}")
     clock, pusher, emb = Clock(), FakePusher(), FakeEmbedder()
     store = RollingAudioStore(settings.audio_dir, SR, 36)
     pipe = Pipeline(emb, emb.class_names, pusher, store=store, clock=clock)

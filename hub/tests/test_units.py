@@ -205,3 +205,4 @@ def test_profile_learned_from_silence_is_thrown_out():
     nov = _feed(fx, _drop_packets(sound_machine(90, rng, level=0.03), rng, 0.2))
     assert float(fx.baseline.bands_db.mean()) > -90
     assert max(nov[-40:]) < 4.0, max(nov[-40:])
+
