@@ -57,6 +57,8 @@ class RingBuffer:
         self._last_emit_pos = 0      # write_pos at last window emission
         self._last_seq: int | None = None
         self._last_timestamp_ms = 0
+        self.got_chunks = 0          # packets received since the hub started
+        self.lost_chunks = 0         # packets that never arrived (filled with silence)
 
     def feed(self, seq: int, timestamp_ms: int, pcm: bytes, recv_ts: float) -> list[AudioWindow]:
         """Add one incoming packet. Return any ready windows."""
@@ -68,12 +70,13 @@ class RingBuffer:
             if gap > 0 and gap < 50:  # tolerate up to ~5s of loss; beyond that, resync
                 pad = np.zeros(gap * self.expected_chunk_samples, dtype=np.int16)
                 self._write(pad)
-                log.warning("Packet gap in room %s: filled %d chunks of silence", self.room_id, gap)
+                self.lost_chunks += gap
             elif gap >= 50:
                 log.warning("Massive packet gap in room %s (gap=%d); resyncing", self.room_id, gap)
                 self._last_emit_pos = self._write_pos  # drop old context
 
         self._write(samples)
+        self.got_chunks += 1
         self._last_seq = seq
         self._last_timestamp_ms = timestamp_ms
 

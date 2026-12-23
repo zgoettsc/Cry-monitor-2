@@ -161,6 +161,11 @@ class Pipeline:
         if st is None:
             return
         now = self.clock()
+        # Audio arriving proves the monitor is alive even when its small
+        # check-in packets are being lost on weak WiFi.
+        seen = self._node_seen.get(node_id)
+        if seen is not None:
+            self._node_seen[node_id] = (now, *seen[1:])
         pcm = np.frombuffer(pkt.pcm, dtype=np.int16)
         dur = pcm.size / settings.sample_rate
         # Keep a continuous timeline; resync if the node's clock drifts or it restarts.
@@ -239,7 +244,9 @@ class Pipeline:
         if st is None or pcm.size < settings.sample_rate:      # under a second
             return False
         samples = pcm.astype(np.float32) / 32768.0 if pcm.dtype == np.int16 else pcm
-        frames = st.fx.mel.frames_db(samples)
+        frames = st.fx.mel.heard_frames_db(samples)
+        if frames.shape[0] < 20:                                # mostly dropped audio
+            return False
         st.calibrating_until, st.calib_frames = 0.0, []
         st.fx.baseline.calibrate(frames)
         self._save_baseline(st, self.clock())
@@ -256,8 +263,10 @@ class Pipeline:
         hop = settings.hop_seconds
 
         if st.calibrating_until:
-            st.calib_frames.append(st.fx.mel.frames_db(samples))
-            if end_ts >= st.calibrating_until:
+            st.calib_frames.append(st.fx.mel.heard_frames_db(samples))
+            if end_ts >= st.calibrating_until and sum(len(f) for f in st.calib_frames) < 20:
+                st.calibrating_until = end_ts + 10              # too much dropped audio; keep listening
+            elif end_ts >= st.calibrating_until:
                 st.fx.baseline.calibrate(np.concatenate(st.calib_frames))
                 st.calibrating_until, st.calib_frames = 0.0, []
                 self._save_baseline(st, end_ts)

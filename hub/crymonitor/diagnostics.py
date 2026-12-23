@@ -94,6 +94,14 @@ def build(db: Session, pipeline) -> str:
         if r.baseline:
             b = r.baseline
             add(f"  profile bands min {min(b):.0f} max {max(b):.0f} mean {sum(b) / len(b):.0f} dB")
+        st = pipeline.rooms.get(r.id) if pipeline is not None else None
+        if st is not None:
+            got, lost = st.ring.got_chunks, st.ring.lost_chunks
+            share = 100.0 * lost / max(1, got + lost)
+            add(f"  audio since hub start: {got} packets received, {lost} lost ({share:.1f}%)")
+            live = st.fx.baseline.bands_db
+            if live is not None:
+                add(f"  profile in use now: mean {float(live.mean()):.0f} dB")
         pts = db.query(TracePoint).filter(TracePoint.room_id == r.id, TracePoint.ts >= now - 600).all()
         if pts:
             nov = [p.novelty for p in pts]

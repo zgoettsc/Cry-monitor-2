@@ -10,6 +10,7 @@ from typing import Optional
 
 import uvicorn
 
+from . import diagnostics  # noqa: F401  (records when the hub program started)
 from .api.app import create_app
 from .config import VERSION, settings
 from .db import User, ensure_hub_id, get_setting, init_db, session
