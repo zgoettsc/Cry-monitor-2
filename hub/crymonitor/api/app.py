@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import shutil
+import re
 import socket
 import subprocess
 import threading
@@ -23,6 +24,7 @@ from ..config import CLASSES, VERSION, settings
 from ..db import (Event, Invite, Label, ModelVersion, Node, PushDevice, Room, TracePoint, User,
                   UserRoomPrefs, ensure_hub_id, get_db, get_setting, now_ts, session, set_setting)
 from ..detect import train as trainer
+from ..detect.alerts import merged_class_rules
 from . import auth
 from .auth import current_user, owner
 
@@ -51,6 +53,8 @@ class PrefsIn(BaseModel):
     critical: Optional[bool] = None
     schedules: Optional[list[dict]] = None
     realert_minutes: Optional[int] = Field(default=None, ge=1, le=120)
+    # {"talking": {"enabled": true, "start": "19:00", "end": "07:00"}}; no start/end = all day
+    class_rules: Optional[dict[str, dict]] = None
 
 class LabelIn(BaseModel):
     start_ts: float
@@ -169,10 +173,14 @@ def _prefs(db: Session, user: User, room_id: int) -> UserRoomPrefs:
     return p
 
 
-def _prefs_out(p: UserRoomPrefs) -> dict:
-    return {"enabled": p.enabled, "sensitivity": p.sensitivity, "min_duration_s": p.min_duration_s,
-            "tone": p.tone, "critical": p.critical, "schedules": p.schedules,
-            "realert_minutes": p.realert_minutes, "snooze_until": p.snooze_until}
+def _prefs_out(p: UserRoomPrefs, db: Optional[Session] = None, room: Optional[Room] = None) -> dict:
+    out = {"enabled": p.enabled, "sensitivity": p.sensitivity, "min_duration_s": p.min_duration_s,
+           "tone": p.tone, "critical": p.critical, "schedules": p.schedules,
+           "realert_minutes": p.realert_minutes, "snooze_until": p.snooze_until}
+    if db is not None and room is not None:
+        stored = get_setting(db, f"class_rules:{p.user_id}:{p.room_id}")
+        out["class_rules"] = merged_class_rules(stored, room.alert_classes)
+    return out
 
 
 def create_app(pipeline=None) -> FastAPI:
@@ -352,13 +360,13 @@ def create_app(pipeline=None) -> FastAPI:
 
     @app.get("/rooms/{room_id}/prefs")
     def prefs_get(room_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-        _room(db, room_id)
-        return _prefs_out(_prefs(db, user, room_id))
+        room = _room(db, room_id)
+        return _prefs_out(_prefs(db, user, room_id), db, room)
 
     @app.put("/rooms/{room_id}/prefs")
     def prefs_put(room_id: int, body: PrefsIn, user: User = Depends(current_user),
                   db: Session = Depends(get_db)):
-        _room(db, room_id)
+        room = _room(db, room_id)
         p = _prefs(db, user, room_id)
         for k in ("enabled", "min_duration_s", "tone", "critical", "schedules", "realert_minutes", "sensitivity"):
             v = getattr(body, k)
@@ -366,8 +374,22 @@ def create_app(pipeline=None) -> FastAPI:
                 setattr(p, k, v)
         if body.use_room_sensitivity:
             p.sensitivity = None
+        if body.class_rules is not None:
+            clean = {}
+            for cls, r in body.class_rules.items():
+                if cls not in CLASSES or not isinstance(r, dict):
+                    continue
+                start, end = r.get("start") or None, r.get("end") or None
+                for t in (start, end):
+                    if t is not None and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
+                        raise HTTPException(422, "Times look like 19:00")
+                clean[cls] = {"enabled": bool(r.get("enabled")), "start": start if end else None,
+                              "end": end if start else None}
+            set_setting(db, f"class_rules:{user.id}:{room_id}", clean)
         db.commit()
-        return _prefs_out(p)
+        if pipeline is not None:
+            pipeline.refresh()
+        return _prefs_out(p, db, room)
 
     @app.post("/rooms/{room_id}/snooze")
     def snooze(room_id: int, minutes: int = Query(ge=0, le=720), user: User = Depends(current_user),
@@ -477,6 +499,21 @@ def create_app(pipeline=None) -> FastAPI:
         ev.reviewed_correct = body.correct
         db.commit()
         return {"event": _events_out(db, [ev])[0], "label": _label_out(lab)}
+
+    @app.post("/events/{event_id}/reset")
+    def reset(event_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+        """Undo a tag: remove the tags made on this sound and put it back up for review."""
+        ev = db.get(Event, event_id)
+        if ev is None:
+            raise HTTPException(404, "Event not found")
+        for lab in db.query(Label).filter(Label.room_id == ev.room_id, Label.start_ts >= ev.start_ts - 0.5,
+                                          Label.end_ts <= ev.end_ts + 0.5).all():
+            if lab.audio_path:
+                Path(lab.audio_path).unlink(missing_ok=True)
+            db.delete(lab)
+        ev.reviewed_correct = None
+        db.commit()
+        return _events_out(db, [ev])[0]
 
     @app.post("/events/{event_id}/not-alert")
     def not_alert(event_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):

@@ -7,17 +7,20 @@ struct RoomView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var audio = AudioService.shared
 
-    @State private var hours: Double = 12
-    @State private var endDate = Date()
-    @State private var followNow = true
+    /// The stretch of time on the graph. Pinch, drag or the buttons change it.
+    @State private var range: ClosedRange<Date> = Date().addingTimeInterval(-3 * 3600)...Date()
+    @State private var loadKey = 0                   // bumped when the window settles, to fetch its data
     @State private var timeline: Timeline?
     @State private var selection: ClosedRange<Date>?
     @State private var tagging = false
     @State private var listening = false
     @State private var loading = false
+    @State private var playingID: Int?               // the sound whose clip is playing
 
     private var room: Room? { state.rooms.first { $0.id == roomID } }
-    private var range: ClosedRange<Date> { endDate.addingTimeInterval(-hours * 3600)...endDate }
+    private var span: TimeInterval { range.upperBound.timeIntervalSince(range.lowerBound) }
+    /// The window ends at the present (within a few seconds), so it should keep up with it.
+    private var followNow: Bool { Date().timeIntervalSince(range.upperBound) < max(5, span * 0.02) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,7 +32,7 @@ struct RoomView: View {
                         rangePicker
                         chartCard
                         if let selection { selectionBar(selection) }
-                        Text("Tap a moment, or drag across a stretch, then play it or tag what it was.")
+                        Text("Pinch to zoom, drag to move through time. Tap a sound to pick it, or press and hold, then drag, to mark any stretch.")
                             .font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.horizontal, 6)
                         if room.unreviewed > 0 {
                             NavigationLink {
@@ -57,7 +60,7 @@ struct RoomView: View {
         }
         .background(Theme.bg.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .task(id: "\(hours)-\(endDate.timeIntervalSince1970)") { await load() }
+        .task(id: loadKey) { await load() }
         .sheet(isPresented: $tagging) {
             if let selection {
                 TagSheet(roomID: roomID, range: selection, guess: guess(for: selection)) { await reload() }
@@ -116,16 +119,20 @@ struct RoomView: View {
 
     private var rangePicker: some View {
         HStack(spacing: 4) {
-            ForEach([1.0, 3.0, 12.0, 24.0], id: \.self) { h in
+            ForEach([300.0, 3600.0, 21600.0, 86400.0], id: \.self) { (seconds: Double) in
+                let title = seconds < 3600 ? "\(Int(seconds / 60)) min" : "\(Int(seconds / 3600)) h"
+                let on = abs(span - seconds) < seconds * 0.02
                 Button {
-                    hours = h
+                    // Keep the same right-hand edge, change how much time is shown.
+                    range = TimelineChart.window(lower: range.upperBound.addingTimeInterval(-seconds), span: seconds)
                     selection = nil
+                    loadKey += 1
                 } label: {
-                    Text("\(Int(h)) h")
-                        .font(.system(size: 14, weight: hours == h ? .bold : .semibold))
-                        .foregroundStyle(hours == h ? Theme.text : Theme.muted)
+                    Text(title)
+                        .font(.system(size: 14, weight: on ? .bold : .semibold))
+                        .foregroundStyle(on ? Theme.text : Theme.muted)
                         .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(hours == h ? Theme.pressed : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                        .background(on ? Theme.pressed : Color.clear, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
         }
@@ -136,7 +143,7 @@ struct RoomView: View {
     private var chartCard: some View {
         VStack(spacing: 8) {
             if let timeline {
-                TimelineChart(timeline: timeline, range: range, selection: $selection)
+                TimelineChart(timeline: timeline, range: $range, selection: $selection) { loadKey += 1 }
                     .frame(height: 190)
             } else {
                 ProgressView().tint(Theme.teal).frame(maxWidth: .infinity, minHeight: 190)
@@ -171,6 +178,7 @@ struct RoomView: View {
             Button {
                 Task {
                     if audio.isPlayingClip { audio.stopClip(); return }
+                    playingID = nil
                     await state.run {
                         let start = sel.lowerBound.timeIntervalSince1970
                         try await audio.playClip(room: roomID, start: start,
@@ -198,22 +206,68 @@ struct RoomView: View {
         .overlay(RoundedRectangle(cornerRadius: 20).stroke(Theme.yellow, lineWidth: 1.5))
     }
 
+    /// The sounds in the window on screen, newest first.
+    private var shownEvents: [SoundEvent] {
+        (timeline?.events ?? [])
+            .filter { $0.end >= range.lowerBound && $0.start <= range.upperBound }
+            .reversed()
+            .prefix(200)
+            .map { $0 }
+    }
+
     @ViewBuilder private var heardList: some View {
-        if let events = timeline?.events, !events.isEmpty {
+        let shown = shownEvents
+        if !shown.isEmpty {
             SectionLabel(text: "HEARD IN THIS SPAN").padding(.top, 10)
-            VStack(spacing: 0) {
-                let shown = Array(events.reversed().prefix(40))
+            LazyVStack(spacing: 0) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { index, ev in
-                    Button {
-                        selection = ev.start...max(ev.end, ev.start.addingTimeInterval(1))
-                    } label: { EventRow(event: ev) }
-                        .buttonStyle(.plain)
+                    EventRow(event: ev,
+                             playing: audio.isPlayingClip && playingID == ev.id,
+                             select: { selection = eventSpan(ev) },
+                             play: { play(ev) },
+                             tag: {
+                                 selection = eventSpan(ev)
+                                 tagging = true
+                             },
+                             reset: { reset(ev) })
                     if index < shown.count - 1 { Rectangle().fill(Theme.line).frame(height: 1) }
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 20))
+        }
+    }
+
+    private func eventSpan(_ ev: SoundEvent) -> ClosedRange<Date> {
+        ev.start...max(ev.end, ev.start.addingTimeInterval(1))
+    }
+
+    /// Play this sound from its own row, with a second of lead-in and lead-out.
+    private func play(_ ev: SoundEvent) {
+        if audio.isPlayingClip && playingID == ev.id {
+            audio.stopClip()
+            playingID = nil
+            return
+        }
+        audio.stopClip()
+        playingID = ev.id
+        selection = eventSpan(ev)
+        Task {
+            await state.run {
+                let start = ev.startTs - 1
+                try await audio.playClip(room: roomID, start: start, end: min(ev.endTs + 1, start + 170))
+            }
+        }
+    }
+
+    /// Undo a tag so the sound can be played and tagged again.
+    private func reset(_ ev: SoundEvent) {
+        Task {
+            await state.run {
+                let _: SoundEvent = try await HubClient.shared.call("POST", "events/\(ev.id)/reset")
+            }
+            await reload()
         }
     }
 
@@ -228,38 +282,77 @@ struct RoomView: View {
     }
 
     private func page(_ direction: Double) {
-        let moved = endDate.addingTimeInterval(direction * hours * 3600 * 0.8)
-        if moved >= Date() {
-            endDate = Date()
-            followNow = true
-        } else {
-            endDate = moved
-            followNow = false
-        }
+        range = TimelineChart.window(lower: range.lowerBound.addingTimeInterval(direction * span * 0.8), span: span)
         selection = nil
+        loadKey += 1
     }
 
     private func reload() async {
-        if followNow { endDate = Date() }
+        if followNow { range = TimelineChart.window(lower: Date().addingTimeInterval(-span), span: span) }
         await load()
         await state.refresh()
     }
 
+    /// Fetch the window on screen plus most of a window either side, so a drag
+    /// shows data straight away instead of a blank edge.
     private func load() async {
         guard !loading else { return }
         loading = true
         defer { loading = false }
-        let r = range
+        let pad = span * 0.9
+        let start = range.lowerBound.addingTimeInterval(-pad)
+        let end = min(range.upperBound.addingTimeInterval(pad), Date())
         await state.run {
-            timeline = try await HubClient.shared.timeline(room: roomID, start: r.lowerBound, end: r.upperBound)
+            timeline = try await HubClient.shared.timeline(room: roomID, start: start, end: end, points: 1800)
         }
     }
 }
 
+/// One detected sound, with its own Play, Tag and Reset.
 struct EventRow: View {
     let event: SoundEvent
+    var playing = false
+    var select: () -> Void = {}
+    var play: (() -> Void)?
+    var tag: (() -> Void)?
+    var reset: (() -> Void)?
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            summary
+                .contentShape(Rectangle())
+                .onTapGesture(perform: select)
+            if play != nil || tag != nil {
+                HStack(spacing: 8) {
+                    if let play {
+                        RowButton(title: playing ? "Stop" : "Play", systemImage: playing ? "stop.fill" : "play.fill",
+                                  fill: playing ? Theme.yellow : Theme.raised,
+                                  foreground: playing ? Theme.selectionBg : Theme.text, action: play)
+                    }
+                    if event.reviewedCorrect == nil {
+                        if let tag {
+                            RowButton(title: "Tag", systemImage: "tag.fill", fill: Theme.teal, foreground: Theme.bg, action: tag)
+                        }
+                    } else {
+                        if let tag {
+                            RowButton(title: "Change", systemImage: "tag", fill: Theme.raised, foreground: Theme.text, action: tag)
+                        }
+                        if let reset {
+                            RowButton(title: "Reset", systemImage: "arrow.uturn.backward", fill: Theme.raised,
+                                      foreground: Theme.soft, action: reset)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 10)
+        .background(playing ? Theme.selectionBg : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(playing ? Theme.yellow : Color.clear, lineWidth: 1.5))
+    }
+
+    private var summary: some View {
         HStack(spacing: 12) {
             Circle().fill(SoundClass.color(event.shownCls)).frame(width: 12, height: 12)
             (Text(SoundClass.title(event.shownCls)).fontWeight(.semibold).foregroundColor(Theme.text)
@@ -280,8 +373,28 @@ struct EventRow: View {
             }
             Text(TimeText.time(event.startTs)).font(.system(size: 14)).foregroundStyle(Theme.muted)
         }
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
+        .frame(minHeight: 32)
+    }
+}
+
+/// A compact capsule button for use inside a list row.
+struct RowButton: View {
+    let title: String
+    let systemImage: String
+    let fill: Color
+    let foreground: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(foreground)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .background(fill, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -57,7 +57,7 @@ def test_full_flow(api):
     h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
     room = c.post("/rooms", json={"name": "Bedroom"}, headers=h).json()
     rid = room["id"]
-    assert room["shadow_mode"] is True and room["alert_classes"] == ["cry", "scream"]
+    assert room["shadow_mode"] is True and room["alert_classes"] == ["cry", "scream", "calling"]
 
     # A monitor shows up on the network, unassigned, then gets attached to the room.
     pipe.on_heartbeat(protocol.parse(protocol.build_heartbeat("wren-abc123", -50, 5, "2.0.0")), "10.0.0.9")
@@ -113,6 +113,23 @@ def test_full_flow(api):
     assert queue[0]["id"] == ev_snore["id"]                         # flagged false alarms come first
     r = c.post(f"/events/{ev_cry['id']}/review", json={"correct": True}, headers=h).json()
     assert r["event"]["reviewed_correct"] is True and r["label"]["cls"] == "cry"
+    # Undo the tag, check it is back up for review, then tag it again.
+    undone = c.post(f"/events/{ev_cry['id']}/reset", headers=h).json()
+    assert undone["reviewed_correct"] is None and undone["label_cls"] is None
+    assert all(l["start_ts"] != ev_cry["start_ts"] for l in c.get(f"/rooms/{rid}/labels", headers=h).json())
+    r = c.post(f"/events/{ev_cry['id']}/review", json={"correct": True}, headers=h).json()
+    assert r["event"]["reviewed_correct"] is True
+
+    # Per-type alert rules: defaults, then talking only after bedtime.
+    rules = c.get(f"/rooms/{rid}/prefs", headers=h).json()["class_rules"]
+    assert rules["cry"] == {"enabled": True, "start": None, "end": None}
+    assert rules["calling"]["enabled"] and not rules["talking"]["enabled"] and "background" not in rules
+    put = c.put(f"/rooms/{rid}/prefs", headers=h, json={"class_rules": {
+        "talking": {"enabled": True, "start": "19:00", "end": "07:00"}}}).json()
+    assert put["class_rules"]["talking"] == {"enabled": True, "start": "19:00", "end": "07:00"}
+    assert put["class_rules"]["cry"]["enabled"]                     # untouched types keep their default
+    assert c.put(f"/rooms/{rid}/prefs", headers=h, json={"class_rules": {
+        "talking": {"enabled": True, "start": "7pm", "end": "07:00"}}}).status_code == 422
     r = c.post(f"/events/{ev_snore['id']}/review", json={"correct": False, "cls": "moan"}, headers=h).json()
     assert r["event"]["reviewed_correct"] is False and r["label"]["cls"] == "moan"
     assert r["event"]["cls"] == "snore" and r["event"]["label_cls"] == "moan"   # the list shows the person's tag
