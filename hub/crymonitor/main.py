@@ -137,7 +137,9 @@ async def serve() -> None:
     with session() as s:
         ensure_hub_id(s)
     zc = await advertise()
-    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=settings.api_port, log_level="warning"))
+    # timeout_graceful_shutdown: an open Listen session must not block a restart.
+    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=settings.api_port, log_level="warning",
+                                           timeout_graceful_shutdown=3))
     log.info("Wren hub %s listening: api :%d, audio udp :%d", VERSION, settings.api_port, settings.udp_port)
     try:
         await server.serve()

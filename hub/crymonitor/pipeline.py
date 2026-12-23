@@ -88,6 +88,15 @@ class RoomState:
     calibrating_until: float = 0.0
     calib_frames: list = field(default_factory=list)
     baseline_saved: float = 0.0
+    last_audio_ts: float = 0.0      # when sound last arrived from this room's monitor
+    silent_since: float = 0.0       # start of an unbroken run of exact-zero audio (0 = none)
+    health_sent: set = field(default_factory=set)   # (user id, state, incident start) already notified
+
+
+SILENT_AFTER_S = 10.0          # this long of exact-zero audio means the microphone is not delivering
+HEALTH_CHECK_EVERY_S = 15.0
+HEALTH_TEXT = {"offline": "Monitor offline for {m} minutes. This room is not being listened to.",
+               "silent": "Microphone silent for {m} minutes. Check the monitor in this room."}
 
 
 class Pipeline:
@@ -106,6 +115,8 @@ class Pipeline:
         self._live: dict[int, set] = {}
         self._last_refresh = 0.0
         self._last_prune = 0.0
+        self._last_health = 0.0
+        self._started = clock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
 
@@ -166,6 +177,7 @@ class Pipeline:
         seen = self._node_seen.get(node_id)
         if seen is not None:
             self._node_seen[node_id] = (now, *seen[1:])
+        st.last_audio_ts = now
         pcm = np.frombuffer(pkt.pcm, dtype=np.int16)
         dur = pcm.size / settings.sample_rate
         # Keep a continuous timeline; resync if the node's clock drifts or it restarts.
@@ -222,6 +234,12 @@ class Pipeline:
         now = self.clock()
         if now - self._last_refresh > 5:
             self.refresh()
+        if now - self._last_health > HEALTH_CHECK_EVERY_S:
+            self._last_health = now
+            try:
+                self._health_alerts(now)
+            except Exception:  # noqa: BLE001
+                log.exception("health check failed")
         if now - self._last_prune > 600:
             self._last_prune = now
             self.store.prune(now)
@@ -261,6 +279,12 @@ class Pipeline:
         if st is None:
             return
         hop = settings.hop_seconds
+
+        # A working microphone never produces exact zeros; a run of them is a fault.
+        if samples.any():
+            st.silent_since = 0.0
+        elif not st.silent_since:
+            st.silent_since = end_ts - settings.window_seconds
 
         if st.calibrating_until:
             st.calib_frames.append(st.fx.mel.heard_frames_db(samples))
@@ -385,6 +409,45 @@ class Pipeline:
                         ev.alerted = True
                         ev.pushed.add(user.id)
             s.commit()
+
+    # ---------- is the room actually being listened to? ----------
+
+    def health(self, room_id: int, now: Optional[float] = None) -> dict:
+        """ok | no_monitor | offline | silent, and when the problem started."""
+        now = self.clock() if now is None else now
+        st = self.rooms.get(room_id)
+        if st is None or room_id not in self._node_room.values():
+            return {"state": "no_monitor", "since": None}
+        last = st.last_audio_ts or self._started
+        if now - last > settings.node_offline_seconds:
+            return {"state": "offline", "since": last}
+        if st.silent_since and now - st.silent_since >= SILENT_AFTER_S:
+            return {"state": "silent", "since": st.silent_since}
+        return {"state": "ok", "since": None}
+
+    def _health_alerts(self, now: float) -> None:
+        """Tell each person when a room has been deaf for longer than they chose.
+        Sent in learning mode too: it is about the monitor, not about a sound."""
+        from .db import get_setting
+        for room_id, st in list(self.rooms.items()):
+            h = self.health(room_id, now)
+            if h["state"] not in HEALTH_TEXT:
+                st.health_sent.clear()
+                continue
+            with session() as s:
+                room = s.get(Room, room_id)
+                for user in s.query(User).all():
+                    minutes = int(get_setting(s, f"health_minutes:{user.id}", 30) or 0)
+                    key = (user.id, h["state"], int(h["since"]))
+                    if minutes <= 0 or now - h["since"] < minutes * 60 or key in st.health_sent:
+                        continue
+                    st.health_sent.add(key)
+                    alert = Alert(title=room.name if room else "Wren",
+                                  body=HEALTH_TEXT[h["state"]].format(m=minutes),
+                                  room_id=room_id, event_id=0)
+                    for dev in s.query(PushDevice).filter(PushDevice.user_id == user.id).all():
+                        if self.pusher:
+                            self.pusher.send(dev.platform, dev.token, dev.sandbox, alert)
 
     # ---------- live status for the app ----------
 

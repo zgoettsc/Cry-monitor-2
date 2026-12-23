@@ -112,26 +112,44 @@ class RollingAudioStore:
                 out[dst0:dst0 + k] = data[src0:src0 + k]
         return out
 
-    def prune(self, now: Optional[float] = None) -> int:
-        """Delete audio older than the retention window. Returns files removed."""
+    def prune(self, now: Optional[float] = None, max_used: float = 0.80) -> int:
+        """Delete audio older than the retention window, then, if the disk is
+        still more than `max_used` full, the oldest audio until it is not.
+        Tagged clips live elsewhere and are never touched. Returns files removed."""
         now = time.time() if now is None else now
         cutoff_min = int((now - self.retention_hours * 3600) // 60)
-        removed = 0
         if not self.root.exists():
             return 0
+        files: list[tuple[int, Path]] = []
         for room_dir in self.root.iterdir():
             if not room_dir.is_dir():
                 continue
-            for day_dir in sorted(room_dir.iterdir()):
-                for f in sorted(day_dir.glob("*.flac")):
-                    t = dt.datetime.strptime(day_dir.name + f.stem, "%Y%m%d%H%M").replace(
-                        tzinfo=dt.timezone.utc)
-                    if int(t.timestamp() // 60) < cutoff_min:
-                        f.unlink(missing_ok=True)
-                        removed += 1
-                if not any(day_dir.iterdir()):
-                    shutil.rmtree(day_dir, ignore_errors=True)
+            for day_dir in room_dir.iterdir():
+                for f in day_dir.glob("*.flac"):
+                    try:
+                        t = dt.datetime.strptime(day_dir.name + f.stem, "%Y%m%d%H%M").replace(
+                            tzinfo=dt.timezone.utc)
+                    except ValueError:
+                        continue
+                    files.append((int(t.timestamp() // 60), f))
+        files.sort(key=lambda x: x[0])
+        removed = 0
+        for minute, f in files:
+            too_old = minute < cutoff_min
+            if not too_old and self._used_fraction() <= max_used:
+                break
+            f.unlink(missing_ok=True)
+            removed += 1
+        for room_dir in self.root.iterdir():
+            if room_dir.is_dir():
+                for day_dir in room_dir.iterdir():
+                    if day_dir.is_dir() and not any(day_dir.iterdir()):
+                        shutil.rmtree(day_dir, ignore_errors=True)
         return removed
+
+    def _used_fraction(self) -> float:
+        u = shutil.disk_usage(self.root)
+        return u.used / u.total if u.total else 0.0
 
 
 def wav_bytes(pcm: np.ndarray, sample_rate: int = 16000) -> bytes:

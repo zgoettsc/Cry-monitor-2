@@ -13,7 +13,7 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.0.6"
+VERSION = "2.0.7"
 
 # Sound classes the model predicts. Order is the model's output order.
 CLASSES = (
@@ -39,7 +39,9 @@ class Settings(BaseSettings):
     window_seconds: float = 1.0
     hop_seconds: float = 0.5
 
-    audio_retention_hours: int = 36   # rolling raw audio kept for tagging
+    # Rolling raw audio kept for tagging and review. In practice the card fills
+    # first: audio is also dropped, oldest first, once the disk is 80% full.
+    audio_retention_hours: int = 24 * 60
     trace_retention_days: int = 30    # per-second trace kept for the graph
     auto_train_new_labels: int = 15   # retrain after this many new labels
     node_offline_seconds: int = 90

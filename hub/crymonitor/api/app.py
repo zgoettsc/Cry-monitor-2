@@ -57,6 +57,11 @@ class LabelIn(BaseModel):
     end_ts: float
     cls: str
 
+class MySettingsIn(BaseModel):
+    # Minutes a room may be offline or silent before this person is told. 0 = never.
+    health_alert_minutes: int = Field(30, ge=0, le=240)
+
+
 class ReviewIn(BaseModel):
     correct: bool
     cls: Optional[str] = None   # the right class when correct is False
@@ -83,6 +88,11 @@ class MeIn(BaseModel):
     timezone: Optional[str] = None
 
 
+def diagnostics_started() -> float:
+    from .. import diagnostics
+    return diagnostics.STARTED
+
+
 def _room(db: Session, room_id: int) -> Room:
     room = db.get(Room, room_id)
     if room is None:
@@ -96,6 +106,7 @@ def _room_out(r: Room, db: Session, pipeline=None) -> dict:
     pending = db.query(Event).filter(Event.room_id == r.id, Event.reviewed_correct.is_(None),
                                      Event.end_ts > Event.start_ts).count()
     live = pipeline.live_status(r.id) if pipeline is not None else {"novelty": 0.0, "active": None}
+    health = pipeline.health(r.id) if pipeline is not None else {"state": "ok", "since": None}
     active_id = live["active"]["event_id"] if live["active"] else -1
     last = db.query(Event).filter(Event.room_id == r.id, Event.end_ts > Event.start_ts,
                                   Event.id != active_id).order_by(Event.start_ts.desc()).first()
@@ -108,7 +119,9 @@ def _room_out(r: Room, db: Session, pipeline=None) -> dict:
             "id": r.id, "name": r.name, "shadow_mode": r.shadow_mode, "alert_classes": r.alert_classes,
             "sensitivity": r.sensitivity, "model_version": r.model_version,
             "has_baseline": r.baseline is not None, "baseline_at": r.baseline_at,
-            "online": online, "nodes": [n.id for n in nodes], "unreviewed": pending}
+            "online": online or health["state"] in ("ok", "silent"),
+            "health": health["state"], "health_since": health["since"],
+            "nodes": [n.id for n in nodes], "unreviewed": pending}
 
 
 def _events_out(db: Session, events: list) -> list[dict]:
@@ -560,7 +573,19 @@ def create_app(pipeline=None) -> FastAPI:
                 "push_configured": bool(pusher and getattr(pusher, "configured", lambda: False)()),
                 "model_ready": bool(pipeline and pipeline.embedder is not None),
                 "audio_retention_hours": settings.audio_retention_hours,
+                "started_at": diagnostics_started(),
                 "firmware_version": _fw_version()}
+
+    @app.get("/me/settings")
+    def my_settings(user: User = Depends(current_user), db: Session = Depends(get_db)):
+        return {"health_alert_minutes": int(get_setting(db, f"health_minutes:{user.id}", 30) or 0)}
+
+    @app.put("/me/settings")
+    def my_settings_update(body: MySettingsIn, user: User = Depends(current_user),
+                           db: Session = Depends(get_db)):
+        set_setting(db, f"health_minutes:{user.id}", body.health_alert_minutes)
+        db.commit()
+        return {"health_alert_minutes": body.health_alert_minutes}
 
     @app.get("/system/diagnostics")
     def diagnostics_report(_: User = Depends(owner), db: Session = Depends(get_db)):

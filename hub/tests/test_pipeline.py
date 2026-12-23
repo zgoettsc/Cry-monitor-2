@@ -103,39 +103,79 @@ def test_louder_sound_machine_becomes_the_new_baseline(hub):
     assert _events()[-1].cls == "cry"                           # and still hears a cry
 
 
-def test_training_on_tags_overrides_the_fallback(hub):
-    pipe, clock, pusher = hub
-    _setup(pipe)
-    rng = np.random.default_rng(6)
-    feed(pipe, clock, 1, sound_machine(60, rng))
-    # Two "nights" of tagged audio: this family's harmonic sound is *talking*, not crying.
+def _tag_nights(pipe, clock, rng, kinds, nights=2):
+    """Tag 3 x 8 s of each (sound, class) pair on each of `nights` nights."""
+    from crymonitor.audio.store import save_flac
     with session() as s:
-        for night in range(2):
-            for kind, cls in ((cry, "talking"), (snore, "snore")):
+        for _ in range(nights):
+            for make, cls in kinds:
                 for _ in range(3):
                     start = clock.t
-                    audio = sound_machine(8, rng) + kind(8)
+                    audio = sound_machine(8, rng) + make(8)
                     feed(pipe, clock, 1, audio)
                     path = pipe.store.root / f"lab{start}.flac"
-                    from crymonitor.audio.store import save_flac
                     save_flac(path, (audio * 32767).astype(np.int16), SR)
                     s.add(Label(room_id=1, start_ts=start, end_ts=start + 8, cls=cls, audio_path=str(path)))
                     feed(pipe, clock, 1, sound_machine(6, rng))
             clock.t += 86400
         s.commit()
-    result = trainer.train_room(1, pipe.embedder)
-    assert result and result["version"] == 1 and result["nights"] == 2
-    assert result["accuracy"] > 0.9
-    pipe.refresh()
+
+
+def _hear(pipe, clock, pusher, rng, sound):
     pusher.sent.clear()
     with session() as s:
         s.query(Event).delete(); s.commit()
     feed(pipe, clock, 1, sound_machine(30, rng))
-    feed(pipe, clock, 1, sound_machine(20, rng) + cry(20))
+    feed(pipe, clock, 1, sound_machine(20, rng) + sound)
     feed(pipe, clock, 1, sound_machine(15, rng))
-    ev = _events()[-1]
-    assert ev.cls == "talking" and not ev.would_alert
-    assert pusher.sent == []
+    return _events()[-1]
+
+
+def chatter(seconds):
+    """A harmonic voice the general model mistakes for crying, at another pitch."""
+    return cry(seconds, f0=900.0)
+
+
+def test_tags_without_any_cry_can_never_switch_off_cry_detection(hub):
+    """A room tagged only with talking and snoring must still alert on a cry."""
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    rng = np.random.default_rng(6)
+    feed(pipe, clock, 1, sound_machine(60, rng))
+    _tag_nights(pipe, clock, rng, ((chatter, "talking"), (snore, "snore")))
+    result = trainer.train_room(1, pipe.embedder)
+    assert result and result["version"] == 1 and result["nights"] == 2
+    pipe.refresh()
+    ev = _hear(pipe, clock, pusher, rng, cry(20))
+    assert ev.would_alert and len(pusher.sent) >= 1
+
+
+def test_room_model_quiets_a_false_alarm_once_it_has_real_cries(hub):
+    """With cries tagged on two nights, the room's model may overrule the general one."""
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    rng = np.random.default_rng(6)
+    feed(pipe, clock, 1, sound_machine(60, rng))
+    _tag_nights(pipe, clock, rng, ((chatter, "talking"), (snore, "snore"), (cry, "cry")))
+    result = trainer.train_room(1, pipe.embedder)
+    assert result and result["accuracy"] > 0.9
+    pipe.refresh()
+    ev = _hear(pipe, clock, pusher, rng, chatter(20))
+    assert ev.cls == "talking" and not ev.would_alert and pusher.sent == []
+    ev = _hear(pipe, clock, pusher, rng, cry(20))
+    assert ev.cls == "cry" and ev.would_alert and len(pusher.sent) >= 1
+
+
+def test_cries_from_one_night_are_not_yet_enough_to_overrule(hub):
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    rng = np.random.default_rng(6)
+    feed(pipe, clock, 1, sound_machine(60, rng))
+    _tag_nights(pipe, clock, rng, ((chatter, "talking"), (snore, "snore"), (cry, "cry")), nights=1)
+    assert trainer.train_room(1, pipe.embedder)
+    pipe.refresh()
+    ev = _hear(pipe, clock, pusher, rng, chatter(20))
+    assert ev.would_alert          # still treated as a possible cry: the safety net holds
 
 
 def test_alert_wording():
@@ -168,3 +208,65 @@ def test_live_status_and_repeat_alerts_and_not_a_cry(hub):
     assert len(pusher.sent) == 2                                  # no more repeats
     feed(pipe, clock, 1, sound_machine(15, rng))
     assert pipe.live_status(1)["active"] is None
+
+
+def _attach_monitor(pipe, clock):
+    from crymonitor import protocol
+    from crymonitor.db import Node
+    pipe.on_heartbeat(protocol.parse(protocol.build_heartbeat("wren-abc123", -50, 5, "2.0.0")), "10.0.0.9")
+    pipe.refresh()
+    with session() as s:
+        s.get(Node, "wren-abc123").room_id = 1
+        s.commit()
+    pipe.refresh()
+
+
+def test_room_health_tells_offline_and_silent_from_quiet(hub):
+    pipe, clock, pusher = hub
+    _setup(pipe, shadow=True)                       # learning mode: sound alerts are off
+    assert pipe.health(1)["state"] == "no_monitor"
+    _attach_monitor(pipe, clock)
+    rng = np.random.default_rng(8)
+    st = pipe.rooms[1]
+
+    feed(pipe, clock, 1, sound_machine(30, rng))
+    st.last_audio_ts = clock.t
+    assert pipe.health(1)["state"] == "ok"
+
+    # The microphone wire comes loose: packets still arrive, every sample is zero.
+    feed(pipe, clock, 1, np.zeros(20 * SR, dtype=np.float32))
+    st.last_audio_ts = clock.t
+    h = pipe.health(1)
+    assert h["state"] == "silent" and clock.t - h["since"] >= 15
+
+    # Told after the delay this person chose (30 minutes by default), once, even in learning mode.
+    pipe._health_alerts(clock.t + 29 * 60)
+    assert pusher.sent == []
+    st.last_audio_ts = clock.t + 31 * 60 - 1         # still sending (zeros) at that time
+    pipe._health_alerts(clock.t + 31 * 60)
+    assert len(pusher.sent) == 1 and "silent" in pusher.sent[0][1].body.lower()
+    pipe._health_alerts(clock.t + 32 * 60)
+    assert len(pusher.sent) == 1
+
+    # Sound returns, then the monitor drops off the network.
+    feed(pipe, clock, 1, sound_machine(10, rng))
+    st.last_audio_ts = clock.t
+    assert pipe.health(1)["state"] == "ok"
+    clock.t += 200
+    assert pipe.health(1)["state"] == "offline"
+
+
+def test_old_audio_is_dropped_when_the_card_fills(hub, monkeypatch):
+    pipe, clock, _ = hub
+    store = pipe.store
+    for minute in range(5):
+        store.append(1, np.ones(SR * 60, dtype=np.int16), 1_700_000_000 - (1_700_000_000 % 60) + minute * 60)
+    store.close()
+    files = sorted(store.root.rglob("*.flac"))
+    assert len(files) == 5
+    now = 1_700_000_000 + 3600
+    used = iter([0.95, 0.95, 0.5])                   # over the limit until two files are gone
+    monkeypatch.setattr(store, "_used_fraction", lambda: next(used, 0.5))
+    assert store.prune(now) >= 1
+    left = sorted(store.root.rglob("*.flac"))
+    assert 0 < len(left) < 5 and left[-1] == files[-1]      # the newest audio survives
