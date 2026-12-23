@@ -221,7 +221,23 @@ class Pipeline:
 
     # ---------- analysis (worker thread) ----------
 
+    def drop_unfinished_events(self) -> int:
+        """A sound is written when it opens and filled in when it closes. If the
+        hub stopped in between (a restart, a power cut), an empty shell is left
+        behind: no type, no level, often no audio. Remove those."""
+        with session() as s:
+            n = s.query(Event).filter(Event.confidence == 0, Event.peak_novelty == 0,
+                                      Event.reviewed_correct.is_(None)).delete()
+            s.commit()
+        return n
+
     def start(self) -> None:
+        try:
+            dropped = self.drop_unfinished_events()
+            if dropped:
+                log.info("Removed %d unfinished sound(s) left by the last shutdown", dropped)
+        except Exception:  # noqa: BLE001
+            log.exception("could not clear unfinished sounds")
         self._thread = threading.Thread(target=self._run, name="analysis", daemon=True)
         self._thread.start()
 
