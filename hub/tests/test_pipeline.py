@@ -103,13 +103,13 @@ def test_louder_sound_machine_becomes_the_new_baseline(hub):
     assert _events()[-1].cls == "cry"                           # and still hears a cry
 
 
-def _tag_nights(pipe, clock, rng, kinds, nights=2):
-    """Tag 3 x 8 s of each (sound, class) pair on each of `nights` nights."""
+def _tag_nights(pipe, clock, rng, kinds, nights=2, per_night=3):
+    """Tag `per_night` x 8 s of each (sound, class) pair on each of `nights` nights."""
     from crymonitor.audio.store import save_flac
     with session() as s:
         for _ in range(nights):
             for make, cls in kinds:
-                for _ in range(3):
+                for _ in range(per_night):
                     start = clock.t
                     audio = sound_machine(8, rng) + make(8)
                     feed(pipe, clock, 1, audio)
@@ -133,7 +133,7 @@ def _hear(pipe, clock, pusher, rng, sound):
 
 def chatter(seconds):
     """A harmonic voice the general model mistakes for crying, at another pitch."""
-    return cry(seconds, f0=900.0)
+    return 2.5 * cry(seconds, f0=900.0)     # clearly above the sound machine, as real talking is
 
 
 def test_tags_without_any_cry_can_never_switch_off_cry_detection(hub):
@@ -156,7 +156,8 @@ def test_room_model_quiets_a_false_alarm_once_it_has_real_cries(hub):
     _setup(pipe)
     rng = np.random.default_rng(6)
     feed(pipe, clock, 1, sound_machine(60, rng))
-    _tag_nights(pipe, clock, rng, ((chatter, "talking"), (snore, "snore"), (cry, "cry")))
+    # Enough cries that, once their pauses are set aside, 30 seconds of real crying remain.
+    _tag_nights(pipe, clock, rng, ((chatter, "talking"), (snore, "snore"), (cry, "cry")), per_night=6)
     result = trainer.train_room(1, pipe.embedder)
     assert result and result["accuracy"] > 0.9
     pipe.refresh()
@@ -322,3 +323,37 @@ def test_sounds_left_unfinished_by_a_power_cut_are_removed(hub):
         s.commit()
     assert pipe.drop_unfinished_events() == 1
     assert [e.cls for e in _events()] == ["cough"]
+
+
+def test_pauses_inside_a_tag_are_not_taught_as_the_tagged_sound(hub, tmp_path):
+    """Cry, 4 s of only the sound machine, cry: all tagged "cry" as one sound."""
+    from crymonitor.audio.features import FeatureExtractor
+    from crymonitor.audio.store import save_flac
+    from crymonitor.config import CLASSES
+    pipe, clock, _ = hub
+    rng = np.random.default_rng(21)
+    fx = FeatureExtractor(SR)
+    machine = sound_machine(40, rng)
+    for i in range(0, machine.size - SR + 1, SR // 2):
+        fx.process(machine[i:i + SR])
+    profile = fx.baseline.bands_db.tolist()
+
+    audio = np.concatenate([sound_machine(4, rng) + cry(4), sound_machine(4, rng), sound_machine(4, rng) + cry(4)])
+    path = tmp_path / "tag.flac"
+    save_flac(path, (audio * 32767).astype(np.int16), SR)
+    lab = Label(room_id=1, start_ts=clock.t, end_ts=clock.t + 12, cls="cry", audio_path=str(path))
+
+    cry_i, bg_i = CLASSES.index("cry"), CLASSES.index("background")
+    _, y_plain, _ = trainer.build_dataset([lab], pipe.embedder)
+    assert set(y_plain) == {cry_i}                               # without a profile: the whole tag is "cry"
+
+    _, y, _ = trainer.build_dataset([lab], pipe.embedder, baseline=profile)
+    assert (y == bg_i).sum() >= 2                                # the pause became sound-machine examples
+    assert (y == cry_i).sum() >= 5 and (y == cry_i).sum() < len(y_plain)
+
+    # A "sound machine" tag is used whole, and a faint tag that never rises is kept as tagged.
+    quiet = tmp_path / "quiet.flac"
+    save_flac(quiet, (sound_machine(6, rng) * 32767).astype(np.int16), SR)
+    faint = Label(room_id=1, start_ts=clock.t, end_ts=clock.t + 6, cls="whimper", audio_path=str(quiet))
+    _, y2, _ = trainer.build_dataset([faint], pipe.embedder, baseline=profile)
+    assert set(y2) == {CLASSES.index("whimper")}
