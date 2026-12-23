@@ -16,6 +16,8 @@ from typing import Optional, Union
 
 AUDIO_MAGIC = 0x43524D32
 HEARTBEAT_MAGIC = AUDIO_MAGIC ^ 0x80000000
+# The hub answers every check-in with this, so a monitor can tell it is being heard.
+ACK = struct.pack("<I", AUDIO_MAGIC ^ 0x40000000)
 _AUDIO = struct.Struct("<IIQII")
 _HEART = struct.Struct("<II32siI16s")
 

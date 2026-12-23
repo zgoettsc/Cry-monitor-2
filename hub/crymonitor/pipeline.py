@@ -116,6 +116,7 @@ class Pipeline:
         self._hash_to_node: dict[int, str] = {}
         self._node_room: dict[str, Optional[int]] = {}
         self._node_seen: dict[str, tuple[float, str, int, str]] = {}  # ts, ip, rssi, fw
+        self._node_uptime: dict[str, int] = {}   # seconds each monitor says it has been running
         self._q: "queue.Queue" = queue.Queue(maxsize=400)
         self._embed_lock = threading.Lock()
         self._live: dict[int, set] = {}
@@ -177,7 +178,22 @@ class Pipeline:
 
     def on_heartbeat(self, hb: Heartbeat, ip: str) -> None:
         self._hash_to_node[hb.node_hash] = hb.node_id
-        self._node_seen[hb.node_id] = (self.clock(), ip, hb.rssi, hb.fw_version)
+        now = self.clock()
+        prev = self._node_seen.get(hb.node_id)
+        prev_up = self._node_uptime.get(hb.node_id)
+        # Write down every return and every restart: a room that goes unheard
+        # must leave a record of when, for how long, and whether the monitor
+        # itself restarted (its running time starts again from zero).
+        if prev is None:
+            log.info("Monitor %s checked in (running %ds, wifi %d dBm, software %s)",
+                     hb.node_id, hb.uptime_s, hb.rssi, hb.fw_version)
+        elif now - prev[0] > 30:
+            log.warning("Monitor %s is back after %ds unheard (running %ds, wifi %d dBm, software %s)",
+                        hb.node_id, int(now - prev[0]), hb.uptime_s, hb.rssi, hb.fw_version)
+        elif prev_up is not None and hb.uptime_s + 5 < prev_up:
+            log.warning("Monitor %s restarted (wifi %d dBm, software %s)", hb.node_id, hb.rssi, hb.fw_version)
+        self._node_uptime[hb.node_id] = hb.uptime_s
+        self._node_seen[hb.node_id] = (now, ip, hb.rssi, hb.fw_version)
 
     def on_audio(self, pkt: AudioPacket) -> None:
         node_id = self._hash_to_node.get(pkt.node_hash)

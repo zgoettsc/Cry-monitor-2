@@ -16,7 +16,7 @@ from .config import VERSION, settings
 from .db import User, ensure_hub_id, get_setting, init_db, session
 from .detect.classifier import load_class_names
 from .pipeline import Pipeline
-from .protocol import AudioPacket, Heartbeat, parse
+from .protocol import ACK, AudioPacket, Heartbeat, parse
 from .push.base import ApnsSender
 
 log = logging.getLogger("crymonitor")
@@ -27,12 +27,24 @@ class UdpProtocol(asyncio.DatagramProtocol):
     def __init__(self, pipeline: Pipeline) -> None:
         self.pipeline = pipeline
 
+        self.transport = None
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+
     def datagram_received(self, data: bytes, addr) -> None:
         pkt = parse(data)
         if isinstance(pkt, AudioPacket):
             self.pipeline.on_audio(pkt)
         elif isinstance(pkt, Heartbeat):
             self.pipeline.on_heartbeat(pkt, addr[0])
+            # Answer, so the monitor knows it is being heard. One that stops
+            # getting answers reconnects and looks for the hub again.
+            if self.transport is not None:
+                try:
+                    self.transport.sendto(ACK, addr)
+                except OSError:
+                    pass
 
 
 def _lan_ip() -> str:
@@ -46,24 +58,36 @@ def _lan_ip() -> str:
         s.close()
 
 
+def pick_addresses(found: list[tuple[str, str]]) -> list[str]:
+    """Which addresses to hand out, from (interface, address) pairs.
+
+    A hub on a cable usually has WiFi up as well, so it has two addresses. Hand
+    out only the cabled one: a monitor given the WiFi address sends a room's
+    audio over the hub's own WiFi link, which is the weaker path and has left
+    rooms unheard for hours."""
+    wired = [ip for name, ip in found if name.startswith(("eth", "en"))]
+    return sorted(set(wired or [ip for _, ip in found]))
+
+
 def _lan_ips() -> list[str]:
-    """Every address the hub has on the home network (WiFi and cable can both be up)."""
-    ips: list[str] = []
+    """The address(es) the hub announces on the home network."""
+    found: list[tuple[str, str]] = []
     try:
         import subprocess
         out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
                              capture_output=True, text=True, timeout=3).stdout
         for line in out.splitlines():
             parts = line.split()
-            if "inet" in parts:
-                ips.append(parts[parts.index("inet") + 1].split("/")[0])
+            if "inet" in parts and len(parts) > 1:
+                found.append((parts[1], parts[parts.index("inet") + 1].split("/")[0]))
     except Exception:  # noqa: BLE001
         pass
+    ips = pick_addresses(found)
     if not ips:
         ip = _lan_ip()
         if ip != "127.0.0.1":
             ips = [ip]
-    return sorted(set(ips))
+    return ips
 
 
 def _hub_identity() -> tuple[str, bool]:

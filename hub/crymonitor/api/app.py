@@ -652,8 +652,10 @@ def create_app(pipeline=None) -> FastAPI:
     def remote(body: RemoteIn, _: User = Depends(owner), db: Session = Depends(get_db)):
         """Turn on away-from-home access with a Cloudflare tunnel token."""
         try:
-            subprocess.run(["sudo", "-n", "/usr/local/bin/wren-remote", body.tunnel_token],
-                           check=True, capture_output=True, timeout=120)
+            # The token goes in on standard input, never as part of the command:
+            # commands run this way are written to the hub's log.
+            subprocess.run(["sudo", "-n", "/usr/local/bin/wren-remote"], input=body.tunnel_token.strip() + "\n",
+                           text=True, check=True, capture_output=True, timeout=120)
         except (subprocess.SubprocessError, FileNotFoundError) as e:
             raise HTTPException(500, f"Could not start remote access: {e}") from e
         set_setting(db, "remote_url", body.public_url.rstrip("/"))
