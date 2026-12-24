@@ -203,6 +203,9 @@ def test_review_pile_only_asks_what_matters(api):
     assert room()["unreviewed"] == 4
     queue = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
     assert sorted(e["cls"] for e in queue) == ["cry", "cry", "other", "talking"]
+    assert [e["cls"] for e in queue][:2] == ["cry", "cry"]            # the kinds that matter come first...
+    assert queue[0]["start_ts"] > queue[1]["start_ts"]                # ...newest first
+    assert [e["cls"] for e in queue][2:] == ["talking", "other"]      # then the rest, newest first
     everything = c.get(f"/rooms/{rid}/events", headers=h).json()
     assert len(everything) == 5
 

@@ -117,6 +117,12 @@ struct SoundEvent: Codable, Identifiable, Equatable {
     var quiet: Bool?
     /// The class to show: a person's tag wins over the hub's guess.
     var shownCls: String { labelCls ?? cls }
+    /// Untagged, and either it alerted (or would have), someone flagged it, or
+    /// the guess is a kind that can alert. These are listed ahead of everything else.
+    var needsEarFirst: Bool {
+        reviewedCorrect == nil && labelCls == nil
+            && (wouldAlert || alerted || flagged == true || ["cry", "scream", "calling"].contains(cls))
+    }
     var start: Date { Date(timeIntervalSince1970: startTs) }
     var end: Date { Date(timeIntervalSince1970: endTs) }
     var duration: Double { endTs - startTs }
