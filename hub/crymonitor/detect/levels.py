@@ -33,6 +33,22 @@ def clip_levels(novelty: list[float]) -> tuple[float, float] | None:
     return round(max(novelty), 1), round(statistics.median(present), 1)
 
 
+FLOOR_WINDOW_S = 900     # look this far either side of a tag
+FLOOR_BAD_DB = 8.0       # a room whose quietest moments sit this far above its profile has a wrong profile
+
+
+def reference_ok(around: list[float]) -> bool:
+    """Was the sound-machine profile right when this tag's levels were measured?
+
+    With a correct profile the room's quiet moments read about 0 dB. If even the
+    quietest tenth of the half hour around a tag sits far above that, the profile
+    was wrong (it happened on the first evening, when dropped audio dragged it
+    down), and the tag's figures mean nothing. Too little to judge counts as ok."""
+    if len(around) < 60:
+        return True
+    return sorted(around)[len(around) // 10] < FLOOR_BAD_DB
+
+
 def night_of(ts: float, tz: str) -> str:
     """Nights run noon to noon, so 11 pm and 3 am belong to the same one."""
     try:
@@ -46,7 +62,8 @@ def summarize(clips: list[tuple[str, float, float, str]]) -> dict:
     """clips: (kind, peak, steady, night). Returns per-kind figures and a suggestion."""
     by: dict[str, list[tuple[float, float]]] = {}
     for kind, peak, steady, _ in clips:
-        by.setdefault(kind, []).append((peak, steady))
+        if kind != "background":        # the sound machine is what everything is measured against
+            by.setdefault(kind, []).append((peak, steady))
     kinds = [{"cls": k, "count": len(v),
               "quietest": round(min(s for _, s in v), 1),
               "typical": round(statistics.median(s for _, s in v), 1),
