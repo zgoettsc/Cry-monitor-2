@@ -16,6 +16,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from .. import config
@@ -83,6 +84,15 @@ class ApnsIn(BaseModel):
     key_id: str
     team_id: str
 
+class AnswerManyIn(BaseModel):
+    ids: list[int]
+    cls: Optional[str] = None
+
+
+class ReviewClearIn(BaseModel):
+    older_than_hours: float = Field(24, ge=0, le=24 * 365)
+
+
 class RemoteIn(BaseModel):
     tunnel_token: str
     public_url: str
@@ -104,11 +114,32 @@ def _room(db: Session, room_id: int) -> Room:
     return room
 
 
+# A sound asks to be reviewed only when a person's answer is worth their time:
+# it alerted or would have, someone flagged it, the hub guessed a kind that can
+# alert, the hub was unsure, or it went on for a while. Short sounds the hub is
+# confident about (a cough, a bump) stay in the list with their Tag button but
+# do not ask. Everything from before a room's "cleared" time has been waved off.
+REVIEW_UNSURE_BELOW = 0.6
+REVIEW_LONG_SECONDS = 10.0
+REVIEW_KINDS = ("cry", "scream", "calling")
+
+
+def _review_cleared(db: Session, room_id: int) -> float:
+    return float(get_setting(db, f"review_cleared:{room_id}", 0) or 0)
+
+
+def needs_review_filter(db: Session, room_id: int):
+    return and_(Event.room_id == room_id, Event.reviewed_correct.is_(None), Event.end_ts > Event.start_ts,
+                Event.start_ts >= _review_cleared(db, room_id),
+                or_(Event.flagged.is_(True), Event.would_alert.is_(True), Event.alerted.is_(True),
+                    Event.cls.in_(REVIEW_KINDS), Event.confidence < REVIEW_UNSURE_BELOW,
+                    (Event.end_ts - Event.start_ts) >= REVIEW_LONG_SECONDS))
+
+
 def _room_out(r: Room, db: Session, pipeline=None) -> dict:
     nodes = db.query(Node).filter(Node.room_id == r.id).all()
     online = any(now_ts() - n.last_seen < settings.node_offline_seconds for n in nodes)
-    pending = db.query(Event).filter(Event.room_id == r.id, Event.reviewed_correct.is_(None),
-                                     Event.end_ts > Event.start_ts).count()
+    pending = db.query(Event).filter(needs_review_filter(db, r.id)).count()
     live = pipeline.live_status(r.id) if pipeline is not None else {"novelty": 0.0, "active": None}
     health = pipeline.health(r.id) if pipeline is not None else {"state": "ok", "since": None}
     active_id = live["active"]["event_id"] if live["active"] else -1
@@ -196,7 +227,7 @@ def create_app(pipeline=None) -> FastAPI:
                 "hostname": socket.gethostname()}
 
     def add_label(db: Session, room_id: int, start: float, end: float, cls: str,
-                  user: User, event_id: Optional[int] = None) -> Label:
+                  user: User, event_id: Optional[int] = None, train: bool = True) -> Label:
         if cls not in CLASSES:
             raise HTTPException(422, f"Unknown class '{cls}'")
         if not (0 < end - start <= 600):
@@ -222,7 +253,8 @@ def create_app(pipeline=None) -> FastAPI:
         # own database connection, which would otherwise wait on this one forever.
         if cls == "background" and pcm is not None and pcm.any():
             pipeline.set_background(room_id, pcm)
-        maybe_train(room_id)
+        if train:
+            maybe_train(room_id)
         return lab
 
     def run_training(room_id: int) -> Optional[dict]:
@@ -479,7 +511,7 @@ def create_app(pipeline=None) -> FastAPI:
         if unreviewed:
             # Review queue: false alarms someone flagged, then would-have-alerted,
             # then the model's least sure calls.
-            q = q.filter(Event.reviewed_correct.is_(None)).order_by(
+            q = q.filter(needs_review_filter(db, room_id)).order_by(
                 Event.flagged.desc(), Event.would_alert.desc(), Event.confidence.asc())
         else:
             q = q.order_by(Event.start_ts.desc())
@@ -499,6 +531,40 @@ def create_app(pipeline=None) -> FastAPI:
         ev.reviewed_correct = body.correct
         db.commit()
         return {"event": _events_out(db, [ev])[0], "label": _label_out(lab)}
+
+    @app.post("/rooms/{room_id}/events/answer")
+    def answer_many(room_id: int, body: AnswerManyIn, user: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+        """Answer several sounds in one go. With no kind given, each is confirmed
+        as what the hub guessed; with a kind, each is tagged as that."""
+        _room(db, room_id)
+        if body.cls is not None and body.cls not in CLASSES:
+            raise HTTPException(422, f"Unknown class '{body.cls}'")
+        done = []
+        for ev in db.query(Event).filter(Event.room_id == room_id, Event.id.in_(body.ids[:200]),
+                                         Event.end_ts > Event.start_ts).order_by(Event.start_ts).all():
+            if body.cls is None and ev.reviewed_correct is not None:
+                continue                     # already answered; confirming must not overwrite a tag
+            cls = body.cls or ev.cls
+            add_label(db, room_id, ev.start_ts, min(ev.end_ts, ev.start_ts + 600), cls, user,
+                      event_id=ev.id, train=False)
+            ev.reviewed_correct = cls == ev.cls
+            done.append(ev)
+        db.commit()
+        if done:
+            maybe_train(room_id)
+        return {"events": _events_out(db, done), "unreviewed": _room_out(_room(db, room_id), db, pipeline)["unreviewed"]}
+
+    @app.post("/rooms/{room_id}/review/clear")
+    def review_clear(room_id: int, body: ReviewClearIn, _: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+        """Wave off the backlog: sounds older than this stop asking to be reviewed.
+        Nothing is deleted; they stay in the list and can still be played and tagged."""
+        room = _room(db, room_id)
+        before = now_ts() - body.older_than_hours * 3600
+        set_setting(db, f"review_cleared:{room_id}", max(before, _review_cleared(db, room_id)))
+        db.commit()
+        return {"unreviewed": _room_out(room, db, pipeline)["unreviewed"]}
 
     @app.post("/events/{event_id}/reset")
     def reset(event_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):

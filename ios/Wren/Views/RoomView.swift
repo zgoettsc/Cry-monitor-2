@@ -16,6 +16,9 @@ struct RoomView: View {
     @State private var listening = false
     @State private var loading = false
     @State private var playingID: Int?               // the sound whose clip is playing
+    @State private var playingGroup: Int?            // ...or the group of sounds playing as one stretch
+    @State private var openGroups: Set<Int> = []     // groups unfolded to show their parts
+    @State private var askClear = false
 
     private var room: Room? { state.rooms.first { $0.id == roomID } }
     private var span: TimeInterval { range.upperBound.timeIntervalSince(range.lowerBound) }
@@ -47,6 +50,9 @@ struct RoomView: View {
                             }
                             .buttonStyle(PillStyle())
                             .padding(.top, 4)
+                            Button("Skip everything older than a day") { askClear = true }
+                                .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.teal)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         heardList
                     }
@@ -69,6 +75,13 @@ struct RoomView: View {
         }
         .fullScreenCover(isPresented: $listening) { ListenView(roomID: roomID) }
         .onDisappear { audio.stopClip() }
+        .confirmationDialog("Stop asking about sounds older than a day?", isPresented: $askClear,
+                            titleVisibility: .visible) {
+            Button("Skip them") { clearBacklog() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Nothing is deleted. They stay in the list and can still be played and tagged.")
+        }
     }
 
     private var header: some View {
@@ -216,26 +229,94 @@ struct RoomView: View {
     }
 
     @ViewBuilder private var heardList: some View {
-        let shown = shownEvents
-        if !shown.isEmpty {
+        let groups = SoundGroup.make(shownEvents)
+        if !groups.isEmpty {
             SectionLabel(text: "HEARD IN THIS SPAN").padding(.top, 10)
             LazyVStack(spacing: 0) {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, ev in
-                    EventRow(event: ev,
-                             playing: audio.isPlayingClip && playingID == ev.id,
-                             select: { selection = eventSpan(ev) },
-                             play: { play(ev) },
-                             tag: {
-                                 selection = eventSpan(ev)
-                                 tagging = true
-                             },
-                             reset: { reset(ev) })
-                    if index < shown.count - 1 { Rectangle().fill(Theme.line).frame(height: 1) }
+                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                    if group.events.count == 1, let ev = group.events.first {
+                        row(ev)
+                    } else {
+                        GroupRow(group: group,
+                                 open: openGroups.contains(group.id),
+                                 playing: audio.isPlayingClip && playingGroup == group.id,
+                                 toggle: {
+                                     if openGroups.contains(group.id) { openGroups.remove(group.id) }
+                                     else { openGroups.insert(group.id) }
+                                 },
+                                 play: { play(group) },
+                                 confirm: { answer(group.pending.map(\.id)) },
+                                 tag: {
+                                     selection = group.start...group.end
+                                     tagging = true
+                                 })
+                        if openGroups.contains(group.id) {
+                            ForEach(group.events) { ev in
+                                row(ev).padding(.leading, 14)
+                            }
+                        }
+                    }
+                    if index < groups.count - 1 { Rectangle().fill(Theme.line).frame(height: 1) }
                 }
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 20))
+        }
+    }
+
+    private func row(_ ev: SoundEvent) -> some View {
+        EventRow(event: ev,
+                 playing: audio.isPlayingClip && playingID == ev.id,
+                 select: { selection = eventSpan(ev) },
+                 play: { play(ev) },
+                 confirm: { answer([ev.id]) },
+                 tag: {
+                     selection = eventSpan(ev)
+                     tagging = true
+                 },
+                 reset: { reset(ev) })
+    }
+
+    /// Play a whole group of sounds as one stretch, pauses included.
+    private func play(_ group: SoundGroup) {
+        if audio.isPlayingClip && playingGroup == group.id {
+            audio.stopClip()
+            playingGroup = nil
+            return
+        }
+        audio.stopClip()
+        playingID = nil
+        playingGroup = group.id
+        selection = group.start...group.end
+        Task {
+            await state.run {
+                let start = group.start.timeIntervalSince1970 - 1
+                try await audio.playClip(room: roomID, start: start,
+                                         end: min(group.end.timeIntervalSince1970 + 1, start + 170))
+            }
+        }
+    }
+
+    /// Confirm these sounds as what Wren guessed.
+    private func answer(_ ids: [Int]) {
+        guard !ids.isEmpty else { return }
+        Task {
+            await state.run {
+                let _: AnswerManyResponse = try await HubClient.shared.call(
+                    "POST", "rooms/\(roomID)/events/answer", body: ["ids": ids])
+            }
+            await reload()
+        }
+    }
+
+    private func clearBacklog() {
+        Task {
+            await state.run {
+                let _: ReviewClearResponse = try await HubClient.shared.call(
+                    "POST", "rooms/\(roomID)/review/clear", body: ["older_than_hours": 24])
+            }
+            await state.refresh()
         }
     }
 
@@ -251,6 +332,7 @@ struct RoomView: View {
             return
         }
         audio.stopClip()
+        playingGroup = nil
         playingID = ev.id
         selection = eventSpan(ev)
         Task {
@@ -314,6 +396,7 @@ struct EventRow: View {
     var playing = false
     var select: () -> Void = {}
     var play: (() -> Void)?
+    var confirm: (() -> Void)?
     var tag: (() -> Void)?
     var reset: (() -> Void)?
 
@@ -330,6 +413,11 @@ struct EventRow: View {
                                   foreground: playing ? Theme.selectionBg : Theme.text, action: play)
                     }
                     if event.reviewedCorrect == nil {
+                        if let confirm {
+                            RowButton(title: "Confirm", systemImage: "checkmark", fill: Theme.green,
+                                      foreground: Color(hex: 0x052417), action: confirm)
+                                .accessibilityLabel("Confirm it was \(SoundClass.title(event.cls).lowercased())")
+                        }
                         if let tag {
                             RowButton(title: "Tag", systemImage: "tag.fill", fill: Theme.teal, foreground: Theme.bg, action: tag)
                         }
@@ -374,6 +462,108 @@ struct EventRow: View {
             Text(TimeText.time(event.startTs)).font(.system(size: 14)).foregroundStyle(Theme.muted)
         }
         .frame(minHeight: 32)
+    }
+}
+
+/// Sounds that came close together (a bedtime chat with pauses, a run of
+/// coughs), shown as one row that can be answered once or unfolded.
+struct SoundGroup: Identifiable {
+    let events: [SoundEvent]                       // newest first
+    var id: Int { events.last?.id ?? 0 }           // the oldest part: stays the same as newer parts join
+    var start: Date { events.last?.start ?? .distantPast }
+    var end: Date { events.map(\.end).max() ?? .distantPast }
+    var soundSeconds: Double { events.reduce(0) { $0 + $1.duration } }
+    var pending: [SoundEvent] { events.filter { $0.reviewedCorrect == nil } }
+
+    /// The kind that fills most of the group, and whether there is more than one kind.
+    var mainCls: String {
+        var seconds: [String: Double] = [:]
+        for ev in events { seconds[ev.shownCls, default: 0] += max(ev.duration, 0.1) }
+        return seconds.max { $0.value < $1.value }?.key ?? "other"
+    }
+    var mixed: Bool { Set(events.map(\.shownCls)).count > 1 }
+
+    /// Join sounds separated by less than `gap` seconds, as long as the whole
+    /// stretch stays short enough to tag in one go.
+    static func make(_ events: [SoundEvent], gap: Double = 30, maxSpan: Double = 570) -> [SoundGroup] {
+        var out: [SoundGroup] = []
+        var current: [SoundEvent] = []
+        for ev in events {                         // newest first
+            if let oldest = current.last, let newest = current.first,
+               oldest.startTs - ev.endTs <= gap, newest.endTs - ev.startTs <= maxSpan {
+                current.append(ev)
+            } else {
+                if !current.isEmpty { out.append(SoundGroup(events: current)) }
+                current = [ev]
+            }
+        }
+        if !current.isEmpty { out.append(SoundGroup(events: current)) }
+        return out
+    }
+}
+
+/// One row for a group of sounds: answer them all at once, or unfold to see each.
+struct GroupRow: View {
+    let group: SoundGroup
+    var open = false
+    var playing = false
+    var toggle: () -> Void
+    var play: () -> Void
+    var confirm: () -> Void
+    var tag: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: toggle) {
+                HStack(spacing: 12) {
+                    Circle().fill(SoundClass.color(group.mainCls)).frame(width: 12, height: 12)
+                    VStack(alignment: .leading, spacing: 1) {
+                        (Text(SoundClass.title(group.mainCls)).fontWeight(.semibold).foregroundColor(Theme.text)
+                         + Text(" · \(group.events.count) sounds").foregroundColor(Theme.muted))
+                            .font(.system(size: 16))
+                        Text(detail).font(.system(size: 13)).foregroundStyle(Theme.muted)
+                    }
+                    Spacer()
+                    if group.pending.isEmpty {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(Theme.green)
+                            .accessibilityLabel("All answered")
+                    }
+                    Image(systemName: open ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.muted)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? "Hides the separate sounds" : "Shows the separate sounds")
+            HStack(spacing: 8) {
+                RowButton(title: playing ? "Stop" : "Play", systemImage: playing ? "stop.fill" : "play.fill",
+                          fill: playing ? Theme.yellow : Theme.raised,
+                          foreground: playing ? Theme.selectionBg : Theme.text, action: play)
+                if !group.pending.isEmpty {
+                    RowButton(title: "Confirm", systemImage: "checkmark", fill: Theme.green,
+                              foreground: Color(hex: 0x052417), action: confirm)
+                        .accessibilityLabel("Confirm all \(group.pending.count) as guessed")
+                }
+                RowButton(title: "Tag all", systemImage: group.pending.isEmpty ? "tag" : "tag.fill",
+                          fill: group.pending.isEmpty ? Theme.raised : Theme.teal,
+                          foreground: group.pending.isEmpty ? Theme.text : Theme.bg, action: tag)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 10)
+        .background(playing ? Theme.selectionBg : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(playing ? Theme.yellow : Color.clear, lineWidth: 1.5))
+    }
+
+    private var detail: String {
+        let from = TimeText.time(group.start.timeIntervalSince1970)
+        let to = TimeText.time(group.end.timeIntervalSince1970)
+        var text = from == to ? from : "\(from) to \(to)"
+        text += " · \(TimeText.duration(group.soundSeconds)) of sound"
+        if group.mixed { text += " · mixed" }
+        return text
     }
 }
 
