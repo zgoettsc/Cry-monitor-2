@@ -113,11 +113,39 @@ struct SoundEvent: Codable, Identifiable, Equatable {
     var flagged: Bool?
     /// What a person tagged this sound as, if anyone has. Absent on older hubs.
     var labelCls: String?
+    /// Quieter than the room's "hide below" level and not a kind that matters. Absent on older hubs.
+    var quiet: Bool?
     /// The class to show: a person's tag wins over the hub's guess.
     var shownCls: String { labelCls ?? cls }
     var start: Date { Date(timeIntervalSince1970: startTs) }
     var end: Date { Date(timeIntervalSince1970: endTs) }
     var duration: Double { endTs - startTs }
+}
+
+/// How loud each kind of tagged sound has been in a room, and the room's two loudness settings.
+struct RoomLevels: Codable {
+    struct Kind: Codable, Identifiable {
+        var cls: String
+        var count: Int
+        var quietest: Double
+        var typical: Double
+        var loudest: Double
+        var id: String { cls }
+    }
+    struct Suggestion: Codable {
+        var ready: Bool
+        var tags: Int
+        var nights: Int
+        var needTags: Int
+        var needNights: Int
+        var quietest: Double?
+        var safeDb: Double?
+    }
+    var kinds: [Kind]
+    var suggestion: Suggestion
+    var triggerDb: Double
+    var hideBelowDb: Double
+    var defaultTriggerDb: Double
 }
 
 /// Reply to answering several sounds at once.

@@ -24,6 +24,7 @@ from ..audio.store import save_flac, wav_bytes
 from ..config import CLASSES, VERSION, settings
 from ..db import (Event, Invite, Label, ModelVersion, Node, PushDevice, Room, TracePoint, User,
                   UserRoomPrefs, ensure_hub_id, get_db, get_setting, now_ts, session, set_setting)
+from ..detect import levels
 from ..detect import train as trainer
 from ..detect.alerts import merged_class_rules
 from . import auth
@@ -84,6 +85,11 @@ class ApnsIn(BaseModel):
     key_id: str
     team_id: str
 
+class LevelsIn(BaseModel):
+    trigger_db: Optional[float] = Field(None, ge=3, le=12)
+    hide_below_db: Optional[float] = Field(None, ge=0, le=15)
+
+
 class AnswerManyIn(BaseModel):
     ids: list[int]
     cls: Optional[str] = None
@@ -124,6 +130,19 @@ REVIEW_LONG_SECONDS = 10.0
 REVIEW_KINDS = ("cry", "scream", "calling")
 
 
+def _levels_setting(db: Session, room_id: int) -> dict:
+    """A room's two loudness settings. trigger_db: how far above the sound machine
+    a sound must be to start a clip. hide_below_db: quieter untagged sounds are
+    kept but left out of the list and the review count (0 = show everything)."""
+    stored = get_setting(db, f"levels:{room_id}") or {}
+    return {"trigger_db": float(stored.get("trigger_db", levels.DEFAULT_TRIGGER_DB)),
+            "hide_below_db": float(stored.get("hide_below_db", 0.0))}
+
+
+def _matters(e) -> bool:
+    return bool(e.flagged or e.would_alert or e.alerted or e.cls in REVIEW_KINDS)
+
+
 def _review_cleared(db: Session, room_id: int) -> float:
     return float(get_setting(db, f"review_cleared:{room_id}", 0) or 0)
 
@@ -132,8 +151,11 @@ def needs_review_filter(db: Session, room_id: int):
     return and_(Event.room_id == room_id, Event.reviewed_correct.is_(None), Event.end_ts > Event.start_ts,
                 Event.start_ts >= _review_cleared(db, room_id),
                 or_(Event.flagged.is_(True), Event.would_alert.is_(True), Event.alerted.is_(True),
-                    Event.cls.in_(REVIEW_KINDS), Event.confidence < REVIEW_UNSURE_BELOW,
-                    (Event.end_ts - Event.start_ts) >= REVIEW_LONG_SECONDS))
+                    Event.cls.in_(REVIEW_KINDS),
+                    # ...and, unless it is quieter than the room's "hide below" level:
+                    and_(Event.peak_novelty >= _levels_setting(db, room_id)["hide_below_db"],
+                         or_(Event.confidence < REVIEW_UNSURE_BELOW,
+                             (Event.end_ts - Event.start_ts) >= REVIEW_LONG_SECONDS))))
 
 
 def _room_out(r: Room, db: Session, pipeline=None) -> dict:
@@ -167,6 +189,7 @@ def _events_out(db: Session, events: list) -> list[dict]:
     lo, hi = min(e.start_ts for e in events) - 600, max(e.end_ts for e in events) + 600
     labels = db.query(Label).filter(Label.room_id.in_(room_ids), Label.end_ts >= lo,
                                     Label.start_ts <= hi).order_by(Label.created_at).all()
+    hide = {rid: _levels_setting(db, rid)["hide_below_db"] for rid in room_ids}
     out = []
     for e in events:
         tag = None
@@ -174,7 +197,12 @@ def _events_out(db: Session, events: list) -> list[dict]:
             if lab.room_id == e.room_id and (lab.event_id == e.id or (
                     lab.start_ts <= e.start_ts + 0.5 and lab.end_ts >= e.end_ts - 0.5)):
                 tag = lab.cls
-        out.append(_event_out(e, tag))
+        row = _event_out(e, tag)
+        # "quiet": below the room's hide level, untagged, and not a kind that matters.
+        # The app leaves these out of its list unless asked to show them.
+        row["quiet"] = bool(tag is None and e.reviewed_correct is None and not _matters(e)
+                            and e.peak_novelty < hide[e.room_id])
+        out.append(row)
     return out
 
 
@@ -554,6 +582,58 @@ def create_app(pipeline=None) -> FastAPI:
         if done:
             maybe_train(room_id)
         return {"events": _events_out(db, done), "unreviewed": _room_out(_room(db, room_id), db, pipeline)["unreviewed"]}
+
+    def _levels_out(db: Session, room_id: int, tz: str) -> dict:
+        """Per-kind loudness from this room's tags. Each tag's two numbers are
+        worked out once from the per-second graph and kept, because the graph
+        itself is only stored for a month."""
+        key = f"label_levels:{room_id}"
+        cache = dict(get_setting(db, key) or {})
+        labs = db.query(Label).filter(Label.room_id == room_id).all()
+        live = {str(l.id) for l in labs}
+        changed = any(k not in live for k in cache)
+        cache = {k: v for k, v in cache.items() if k in live}
+        clips = []
+        for lab in labs:
+            got = cache.get(str(lab.id))
+            if got is None:
+                rows = db.query(TracePoint.novelty).filter(
+                    TracePoint.room_id == room_id, TracePoint.ts >= int(lab.start_ts),
+                    TracePoint.ts <= int(lab.end_ts)).all()
+                pair = levels.clip_levels([float(r[0]) for r in rows])
+                if pair is None:
+                    continue
+                got = cache[str(lab.id)] = list(pair)
+                changed = True
+            clips.append((lab.cls, got[0], got[1], levels.night_of(lab.start_ts, tz)))
+        if changed:
+            set_setting(db, key, cache)
+            db.commit()
+        return {**levels.summarize(clips), **_levels_setting(db, room_id),
+                "default_trigger_db": levels.DEFAULT_TRIGGER_DB}
+
+    @app.get("/rooms/{room_id}/levels")
+    def room_levels(room_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        _room(db, room_id)
+        return _levels_out(db, room_id, user.timezone)
+
+    @app.put("/rooms/{room_id}/levels")
+    def room_levels_set(room_id: int, body: LevelsIn, user: User = Depends(owner),
+                        db: Session = Depends(get_db)):
+        """Change where clips start, or which quiet sounds are left out of the
+        list. Both are plain settings: put the old number back to undo. Hiding
+        deletes nothing; the trigger only affects sounds from now on."""
+        _room(db, room_id)
+        now = _levels_setting(db, room_id)
+        if body.trigger_db is not None:
+            now["trigger_db"] = round(body.trigger_db * 2) / 2
+        if body.hide_below_db is not None:
+            now["hide_below_db"] = round(body.hide_below_db * 2) / 2
+        set_setting(db, f"levels:{room_id}", now)
+        db.commit()
+        if pipeline is not None:
+            pipeline.refresh()
+        return _levels_out(db, room_id, user.timezone)
 
     @app.post("/rooms/{room_id}/review/clear")
     def review_clear(room_id: int, body: ReviewClearIn, _: User = Depends(current_user),
