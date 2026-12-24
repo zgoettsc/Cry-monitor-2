@@ -16,7 +16,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, or_
 from sqlalchemy.orm import Session
 
 from .. import config
@@ -537,10 +537,14 @@ def create_app(pipeline=None) -> FastAPI:
         if before:
             q = q.filter(Event.start_ts < before)
         if unreviewed:
-            # Review queue: false alarms someone flagged, then would-have-alerted,
-            # then the model's least sure calls.
+            # Review queue, most important first: false alarms someone flagged,
+            # then anything that alerted or would have, then guesses of crying,
+            # screaming or calling out, then the rest. Newest first within each.
             q = q.filter(needs_review_filter(db, room_id)).order_by(
-                Event.flagged.desc(), Event.would_alert.desc(), Event.confidence.asc())
+                Event.flagged.desc(),
+                case((or_(Event.alerted.is_(True), Event.would_alert.is_(True)), 0), else_=1),
+                case((Event.cls.in_(REVIEW_KINDS), 0), else_=1),
+                Event.start_ts.desc())
         else:
             q = q.order_by(Event.start_ts.desc())
         return _events_out(db, q.limit(limit).all())

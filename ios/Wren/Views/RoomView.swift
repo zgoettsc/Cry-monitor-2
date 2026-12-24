@@ -235,10 +235,32 @@ struct RoomView: View {
             .map { $0 }
     }
 
+    /// Untagged sounds that matter most: anything that alerted or would have,
+    /// was flagged, or was guessed as crying, screaming or calling out.
+    private var firstEvents: [SoundEvent] {
+        shownEvents.filter(\.needsEarFirst).sorted {
+            let a = $0.wouldAlert || $0.alerted, b = $1.wouldAlert || $1.alerted
+            return a != b ? a : $0.startTs > $1.startTs
+        }
+    }
+
     @ViewBuilder private var heardList: some View {
-        let groups = SoundGroup.make(shownEvents)
+        let first = firstEvents
+        if !first.isEmpty {
+            SectionLabel(text: "CHECK THESE FIRST").padding(.top, 10)
+            LazyVStack(spacing: 0) {
+                ForEach(Array(first.enumerated()), id: \.element.id) { index, ev in
+                    row(ev)
+                    if index < first.count - 1 { Rectangle().fill(Theme.line).frame(height: 1) }
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 20))
+        }
+        let groups = SoundGroup.make(shownEvents.filter { !$0.needsEarFirst })
         if !groups.isEmpty {
-            SectionLabel(text: "HEARD IN THIS SPAN").padding(.top, 10)
+            SectionLabel(text: first.isEmpty ? "HEARD IN THIS SPAN" : "EVERYTHING ELSE IN THIS SPAN").padding(.top, 10)
             LazyVStack(spacing: 0) {
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                     if group.events.count == 1, let ev = group.events.first {
