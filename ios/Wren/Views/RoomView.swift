@@ -19,6 +19,7 @@ struct RoomView: View {
     @State private var playingGroup: Int?            // ...or the group of sounds playing as one stretch
     @State private var openGroups: Set<Int> = []     // groups unfolded to show their parts
     @State private var askClear = false
+    @State private var showQuiet = false             // also list sounds under the room's "hide below" level
 
     private var room: Room? { state.rooms.first { $0.id == roomID } }
     private var span: TimeInterval { range.upperBound.timeIntervalSince(range.lowerBound) }
@@ -220,9 +221,15 @@ struct RoomView: View {
     }
 
     /// The sounds in the window on screen, newest first.
+    private var eventsInWindow: [SoundEvent] {
+        (timeline?.events ?? []).filter { $0.end >= range.lowerBound && $0.start <= range.upperBound }
+    }
+
+    private var quietCount: Int { eventsInWindow.filter { $0.quiet == true }.count }
+
     private var shownEvents: [SoundEvent] {
-        (timeline?.events ?? [])
-            .filter { $0.end >= range.lowerBound && $0.start <= range.upperBound }
+        eventsInWindow
+            .filter { showQuiet || $0.quiet != true }
             .reversed()
             .prefix(200)
             .map { $0 }
@@ -262,6 +269,14 @@ struct RoomView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 20))
+        }
+        if quietCount > 0 {
+            Button(showQuiet ? "Hide \(quietCount) quiet sound\(quietCount == 1 ? "" : "s")"
+                             : "Show \(quietCount) quiet sound\(quietCount == 1 ? "" : "s")") {
+                showQuiet.toggle()
+            }
+            .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.teal)
+            .frame(maxWidth: .infinity, minHeight: 44)
         }
     }
 

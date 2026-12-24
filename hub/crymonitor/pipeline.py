@@ -97,6 +97,7 @@ class RoomState:
     health_sent: set = field(default_factory=set)   # (user id, state, incident start) already notified
     # user_id -> (probability bar, time zone, per-type rules), reloaded with the room
     user_rules: dict = field(default_factory=dict)
+    open_db: float = OPEN_NOVELTY_DB   # dB above the sound machine that starts a clip (per room)
 
 
 SILENT_AFTER_S = 10.0          # this long of exact-zero audio means the microphone is not delivering
@@ -147,6 +148,13 @@ class Pipeline:
                     self.rooms[room.id] = st
                 st.alert_classes = tuple(room.alert_classes or ())
                 st.sensitivity, st.shadow = room.sensitivity, room.shadow_mode
+                # How far above the sound machine a sound must be to start a clip.
+                # A person can raise it per room; it only affects sounds from now on.
+                want = float((get_setting(s, f"levels:{room.id}") or {}).get("trigger_db", OPEN_NOVELTY_DB))
+                if want != st.open_db:
+                    log.info("Room %s: clips now start at %.1f dB above the sound machine (was %.1f)",
+                             room.id, want, st.open_db)
+                    st.open_db = want
                 st.clf.load_version(room.model_version)
                 rules = {}
                 for user in s.query(User).all():
@@ -346,7 +354,7 @@ class Pipeline:
         # voice: a baby can cry for minutes and must never become "the sound machine".
         adoptable = st.event is None or st.event.cls in ADOPTABLE_CLASSES
         f = st.fx.process(samples, frozen=st.event is not None, allow_adopt=adoptable)
-        active = f.novelty >= OPEN_NOVELTY_DB
+        active = f.novelty >= st.open_db
         st.novelty = f.novelty
         st.active_run = st.active_run + 1 if active else 0
 

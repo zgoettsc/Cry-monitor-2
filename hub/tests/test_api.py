@@ -223,3 +223,61 @@ def test_review_pile_only_asks_what_matters(api):
     again = c.post(f"/rooms/{rid}/events/answer", json={"ids": [by["other"]["id"]]}, headers=h).json()
     assert again["events"] == []
     assert c.post(f"/rooms/{rid}/events/answer", json={"ids": [1], "cls": "nope"}, headers=h).status_code == 422
+
+
+def test_learned_levels_and_the_two_undoable_settings(api):
+    """Per-kind loudness comes from the tags; a suggestion appears only with
+    enough crying across enough nights; hiding and the trigger are plain
+    settings that can be put back."""
+    import time
+    from crymonitor.db import Label, TracePoint
+    from crymonitor.detect import levels as lv
+    c, pipe, clock, _ = api
+    h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
+    rid = c.post("/rooms", json={"name": "Bedroom"}, headers=h).json()["id"]
+    base = int(time.time()) - 10 * 86400
+
+    def tag(s, kind, night, at, shape):
+        t0 = base + night * 86400 + at
+        for i, n in enumerate(shape):
+            s.merge(TracePoint(room_id=rid, ts=t0 + i, dbfs=-30.0, novelty=n))
+        s.add(Label(room_id=rid, start_ts=t0, end_ts=t0 + len(shape) - 1, cls=kind))
+
+    with session() as s:
+        for night in range(5):
+            for k in range(4):                      # 20 cries over 5 nights; the quietest sits at 9 dB
+                tag(s, "cry", night, 100 * k, [2, 9 + k, 9 + k, 16, 9 + k, 1])
+            tag(s, "cough", night, 900, [6, 5, 1])
+        s.commit()
+
+    got = c.get(f"/rooms/{rid}/levels", headers=h).json()
+    cry = next(k for k in got["kinds"] if k["cls"] == "cry")
+    assert got["kinds"][0]["cls"] == "cry"                  # kinds that can alert come first
+    assert cry == {"cls": "cry", "count": 20, "quietest": 9.0, "typical": 10.5, "loudest": 16.0}
+    assert got["suggestion"]["ready"] and got["suggestion"]["safe_db"] == 6.0      # 9 dB less a 3 dB margin
+    assert got["trigger_db"] == 4.0 and got["hide_below_db"] == 0.0
+
+    # Too little to go on: no suggestion.
+    few = lv.summarize([("cry", 12.0, 9.0, "n1")] * 19 + [("cry", 12.0, 9.0, "n2")])
+    assert not few["suggestion"]["ready"] and few["suggestion"]["safe_db"] is None
+
+    # Hide quiet sounds: a quiet cough drops out of the list and the count, a quiet cry never does.
+    now = time.time()
+    with session() as s:
+        s.add(Event(room_id=rid, start_ts=now - 50, end_ts=now - 30, cls="cough", confidence=0.9, peak_novelty=5.0))
+        s.add(Event(room_id=rid, start_ts=now - 20, end_ts=now - 18, cls="cry", confidence=0.9, peak_novelty=5.0))
+        s.commit()
+    room = lambda: next(r for r in c.get("/rooms", headers=h).json() if r["id"] == rid)   # noqa: E731
+    assert room()["unreviewed"] == 2
+    assert c.put(f"/rooms/{rid}/levels", json={"hide_below_db": 6}, headers=h).json()["hide_below_db"] == 6.0
+    evs = {e["cls"]: e for e in c.get(f"/rooms/{rid}/events", headers=h).json()}
+    assert evs["cough"]["quiet"] is True and evs["cry"]["quiet"] is False and room()["unreviewed"] == 1
+    c.put(f"/rooms/{rid}/levels", json={"hide_below_db": 0}, headers=h)                   # undo
+    assert room()["unreviewed"] == 2
+
+    # Raise the trigger, check the pipeline took it, and put it back.
+    assert c.put(f"/rooms/{rid}/levels", json={"trigger_db": 6.2}, headers=h).json()["trigger_db"] == 6.0
+    assert pipe.rooms[rid].open_db == 6.0
+    c.put(f"/rooms/{rid}/levels", json={"trigger_db": 4}, headers=h)
+    assert pipe.rooms[rid].open_db == 4.0
+    assert c.put(f"/rooms/{rid}/levels", json={"trigger_db": 20}, headers=h).status_code == 422

@@ -101,6 +101,12 @@ struct RoomSettingsView: View {
             }
 
             Section {
+                NavigationLink("What Wren has learned") { LevelsView(room: current) }
+            } footer: {
+                Text("How loud each kind of sound has been in this room, and where clips start.")
+            }
+
+            Section {
                 if let model {
                     LabeledContent("Model", value: model.version == 0 ? "Not trained yet (using general model)" : "Version \(model.version)")
                     LabeledContent("Tags", value: "\(model.labels.values.reduce(0, +))")
