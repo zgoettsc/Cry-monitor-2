@@ -587,30 +587,35 @@ def create_app(pipeline=None) -> FastAPI:
         """Per-kind loudness from this room's tags. Each tag's two numbers are
         worked out once from the per-second graph and kept, because the graph
         itself is only stored for a month."""
-        key = f"label_levels:{room_id}"
+        key = f"label_levels2:{room_id}"     # label id -> [peak, steady], or [] when it cannot be trusted
         cache = dict(get_setting(db, key) or {})
         labs = db.query(Label).filter(Label.room_id == room_id).all()
         live = {str(l.id) for l in labs}
         changed = any(k not in live for k in cache)
         cache = {k: v for k, v in cache.items() if k in live}
-        clips = []
+        clips, left_out = [], 0
         for lab in labs:
             got = cache.get(str(lab.id))
             if got is None:
-                rows = db.query(TracePoint.novelty).filter(
-                    TracePoint.room_id == room_id, TracePoint.ts >= int(lab.start_ts),
-                    TracePoint.ts <= int(lab.end_ts)).all()
-                pair = levels.clip_levels([float(r[0]) for r in rows])
+                lo, hi = int(lab.start_ts), int(lab.end_ts)
+                rows = db.query(TracePoint.ts, TracePoint.novelty).filter(
+                    TracePoint.room_id == room_id, TracePoint.ts >= lo - levels.FLOOR_WINDOW_S,
+                    TracePoint.ts <= hi + levels.FLOOR_WINDOW_S).all()
+                pair = levels.clip_levels([float(n) for t, n in rows if lo <= t <= hi])
                 if pair is None:
                     continue
-                got = cache[str(lab.id)] = list(pair)
+                got = list(pair) if levels.reference_ok([float(n) for _, n in rows]) else []
+                cache[str(lab.id)] = got
                 changed = True
+            if not got:
+                left_out += 1
+                continue
             clips.append((lab.cls, got[0], got[1], levels.night_of(lab.start_ts, tz)))
         if changed:
             set_setting(db, key, cache)
             db.commit()
         return {**levels.summarize(clips), **_levels_setting(db, room_id),
-                "default_trigger_db": levels.DEFAULT_TRIGGER_DB}
+                "default_trigger_db": levels.DEFAULT_TRIGGER_DB, "left_out": left_out}
 
     @app.get("/rooms/{room_id}/levels")
     def room_levels(room_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):

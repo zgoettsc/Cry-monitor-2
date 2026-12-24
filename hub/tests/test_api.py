@@ -257,6 +257,19 @@ def test_learned_levels_and_the_two_undoable_settings(api):
     assert got["suggestion"]["ready"] and got["suggestion"]["safe_db"] == 6.0      # 9 dB less a 3 dB margin
     assert got["trigger_db"] == 4.0 and got["hide_below_db"] == 0.0
 
+    # The sound machine is the reference, so it is not a row. A tag made while the
+    # room's profile was wrong (nothing near 0 dB for half an hour around it) is left out.
+    with session() as s:
+        tag(s, "background", 0, 5000, [0, 0, 1])
+        bad = base + 7 * 86400
+        for i in range(1200):
+            s.merge(TracePoint(room_id=rid, ts=bad + i, dbfs=-30.0, novelty=40.0 + (i % 7)))
+        s.add(Label(room_id=rid, start_ts=bad + 600, end_ts=bad + 610, cls="talking"))
+        s.commit()
+    again = c.get(f"/rooms/{rid}/levels", headers=h).json()
+    assert {k["cls"] for k in again["kinds"]} == {"cry", "cough"} and again["left_out"] == 1
+    assert lv.reference_ok([0.0] * 500 + [30.0] * 500) and not lv.reference_ok([25.0] * 1000)
+
     # Too little to go on: no suggestion.
     few = lv.summarize([("cry", 12.0, 9.0, "n1")] * 19 + [("cry", 12.0, 9.0, "n2")])
     assert not few["suggestion"]["ready"] and few["suggestion"]["safe_db"] is None
