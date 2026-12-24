@@ -174,3 +174,52 @@ def test_live_listen_requires_sign_in(api):
     with pytest.raises(Exception):
         with c.websocket_connect("/rooms/1/live?token=bad"):
             pass
+
+
+def test_review_pile_only_asks_what_matters(api):
+    """Short sounds the hub is sure of do not ask for review; answering many at
+    once and waving off the backlog both work, and nothing is deleted."""
+    c, pipe, clock, _ = api
+    h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
+    rid = c.post("/rooms", json={"name": "Bedroom"}, headers=h).json()["id"]
+    import time
+    now = time.time()     # "older than a day" is measured against the real clock
+    rows = [  # (age s, length s, kind, confidence, would_alert)
+        (7200, 2, "cough", 0.9, False),     # sure, short: does not ask
+        (7100, 2, "other", 0.4, False),     # unsure: asks
+        (7000, 30, "talking", 0.9, False),  # long: asks
+        (6900, 3, "cry", 0.9, True),        # can alert: asks
+        (90000, 3, "cry", 0.9, True),       # yesterday's backlog: asks until cleared
+    ]
+    with session() as s:
+        for age, length, kind, conf, would in rows:
+            s.add(Event(room_id=rid, start_ts=now - age, end_ts=now - age + length, cls=kind,
+                        confidence=conf, would_alert=would))
+        s.commit()
+
+    def room():
+        return next(r for r in c.get("/rooms", headers=h).json() if r["id"] == rid)
+
+    assert room()["unreviewed"] == 4
+    queue = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
+    assert sorted(e["cls"] for e in queue) == ["cry", "cry", "other", "talking"]
+    everything = c.get(f"/rooms/{rid}/events", headers=h).json()
+    assert len(everything) == 5
+
+    # Wave off everything older than a day: the old cry stops asking but is still listed.
+    assert c.post(f"/rooms/{rid}/review/clear", json={"older_than_hours": 24}, headers=h).json()["unreviewed"] == 3
+    assert len(c.get(f"/rooms/{rid}/events", headers=h).json()) == 5
+
+    # Confirm two as guessed in one go.
+    by = {e["cls"]: e for e in everything if now - e["start_ts"] < 8000}
+    out = c.post(f"/rooms/{rid}/events/answer", json={"ids": [by["talking"]["id"], by["cough"]["id"]]},
+                 headers=h).json()
+    assert {e["label_cls"] for e in out["events"]} == {"talking", "cough"}
+    assert all(e["reviewed_correct"] is True for e in out["events"]) and out["unreviewed"] == 2
+    # Tag two as one kind; confirming again must not overwrite that.
+    out = c.post(f"/rooms/{rid}/events/answer", json={"ids": [by["other"]["id"], by["cry"]["id"]], "cls": "whimper"},
+                 headers=h).json()
+    assert {e["label_cls"] for e in out["events"]} == {"whimper"} and out["unreviewed"] == 0
+    again = c.post(f"/rooms/{rid}/events/answer", json={"ids": [by["other"]["id"]]}, headers=h).json()
+    assert again["events"] == []
+    assert c.post(f"/rooms/{rid}/events/answer", json={"ids": [1], "cls": "nope"}, headers=h).status_code == 422

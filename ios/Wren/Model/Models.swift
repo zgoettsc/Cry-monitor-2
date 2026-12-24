@@ -120,6 +120,17 @@ struct SoundEvent: Codable, Identifiable, Equatable {
     var duration: Double { endTs - startTs }
 }
 
+/// Reply to answering several sounds at once.
+struct AnswerManyResponse: Codable {
+    var events: [SoundEvent]
+    var unreviewed: Int
+}
+
+/// Reply to waving off the review backlog.
+struct ReviewClearResponse: Codable {
+    var unreviewed: Int
+}
+
 struct SoundLabel: Codable, Identifiable, Equatable {
     var id: Int
     var roomId: Int
