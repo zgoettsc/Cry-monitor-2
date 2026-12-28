@@ -39,7 +39,8 @@ jobs:
       - name: Stage the browser installer
         run: |
           set -eu
-          cp out/wren-node-full.bin web/public/flash/
+          # The 8 MB image runs on every board, so it is the one the page installs.
+          cp out/wren-node-full-8mb.bin web/public/flash/wren-node-full.bin
           cat > web/public/flash/manifest.json <<JSON
           {
             "name": "Wren room monitor",
@@ -60,7 +61,7 @@ jobs:
           set -eu
           gh release view firmware-latest >/dev/null 2>&1 || \
             gh release create firmware-latest --title "Monitor firmware (latest)" --notes "Updated automatically by the Firmware workflow."
-          gh release upload firmware-latest out/node.bin out/version.txt --clobber
+          gh release upload firmware-latest out/node.bin out/version.txt out/wren-node-full-8mb.bin --clobber
       # The installer page needs a Firebase key this repository does not have yet.
       # The monitors' software is already published by the step above, so a
       # failure here must not mark the whole build as failed.
