@@ -23,11 +23,12 @@ from scipy.optimize import minimize
 
 from ..config import CLASSES, settings
 from ..db import Label, ModelVersion, Room, get_setting, now_ts, session
-from .classifier import Embedder, Head, head_path
+from .classifier import (EARNED_NIGHTS, EARNED_RECALL, EARNED_WINDOWS, GUARDED, Embedder, FallbackMapper, Head,
+                         head_path, with_safety_net)
 
 log = logging.getLogger(__name__)
 MIN_LABELS = 8
-TRAINING_RULES = 2       # raise when training changes enough that every room should be refitted
+TRAINING_RULES = 3       # raise when training changes enough that every room should be refitted
 
 
 def fit_softmax(X: np.ndarray, y: np.ndarray, n_classes: int, l2: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
@@ -68,6 +69,47 @@ def _fit_head(X: np.ndarray, y: np.ndarray, groups: Optional[np.ndarray] = None)
         for i in range(len(CLASSES)):
             nights[i] = len(np.unique(groups[y == i]))
     return Head(W, b, mu, sd, counts=counts, nights=nights)
+
+
+ALERT_AT = 0.5       # score at which a second counts as "heard as crying, screaming or calling"
+
+
+def prove(X: np.ndarray, y: np.ndarray, groups: np.ndarray, general: np.ndarray) -> tuple[np.ndarray, dict]:
+    """Test the room's model against the general one, each night scored by a
+    model that never heard that night. Returns which classes it has earned a say
+    over, and how the general model, the room's model and the two together did."""
+    proven = np.zeros(len(CLASSES), dtype=bool)
+    nights = np.unique(groups)
+    if len(nights) < 2:
+        return proven, {}
+    guarded = [CLASSES.index(c) for c in GUARDED]
+    room = np.full((len(y), len(CLASSES)), np.nan)
+    for night in nights:
+        te = groups == night
+        if len(np.unique(y[~te])) >= 2:
+            room[te] = _fit_head(X[~te], y[~te]).probs(X[te])
+    ok = ~np.isnan(room[:, 0])
+    if not ok.any():
+        return proven, {}
+    heard_room = room[:, guarded].sum(axis=1) >= ALERT_AT
+    heard_general = general[:, guarded].sum(axis=1) >= ALERT_AT
+    for i in guarded:
+        of = ok & (y == i)
+        if of.sum() >= EARNED_WINDOWS and len(np.unique(groups[of])) >= EARNED_NIGHTS:
+            mine, theirs = float(heard_room[of].mean()), float(heard_general[of].mean())
+            proven[i] = mine >= EARNED_RECALL and mine >= theirs - 0.05
+    trial = Head(np.zeros((1, len(CLASSES))), np.zeros(len(CLASSES)), np.zeros(1), np.ones(1),
+                 counts=np.bincount(y, minlength=len(CLASSES)),
+                 nights=[len(np.unique(groups[y == i])) for i in range(len(CLASSES))], proven=proven)
+    both = np.array([with_safety_net(trial, r, g) for r, g in zip(room[ok], general[ok])])
+    real = np.isin(y[ok], guarded)
+
+    def score(heard: np.ndarray) -> dict:
+        tp, fp, fn = int((real & heard).sum()), int((~real & heard).sum()), int((real & ~heard).sum())
+        return {"recall": round(tp / (tp + fn), 3) if tp + fn else None,
+                "precision": round(tp / (tp + fp), 3) if tp + fp else None, "false": fp, "missed": fn}
+    return proven, {"general": score(heard_general[ok]), "room": score(heard_room[ok]),
+                    "together": score(both[:, guarded].sum(axis=1) >= ALERT_AT)}
 
 
 def grouped_metrics(X: np.ndarray, y: np.ndarray, groups: np.ndarray, alert_idx: list[int]) -> dict:
@@ -127,7 +169,8 @@ def thin(keep: list[int], limit: int) -> list[int]:
 
 def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Chicago",
                   baseline: Optional[np.ndarray] = None,
-                  profiles: Optional[list[np.ndarray]] = None
+                  profiles: Optional[list[np.ndarray]] = None,
+                  scores_out: Optional[list] = None
                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Embeddings, classes and nights for training.
 
@@ -181,11 +224,14 @@ def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Ch
     bg_at = [i for i, (_, k, _) in enumerate(picked) if k == bg]
     keep = set(thin(bg_at, max(MIN_BACKGROUND, most)))
     picked = [row for i, row in enumerate(picked) if row[1] != bg or i in keep]
-    X = np.stack([embedder.run(w)[0] for w, _, _ in picked]).astype(np.float64)
+    ran = [embedder.run(w) for w, _, _ in picked]
+    if scores_out is not None:
+        scores_out.extend(scores for _, scores in ran)
+    X = np.stack([emb for emb, _ in ran]).astype(np.float64)
     return X, np.array([k for _, k, _ in picked]), np.array([n for _, _, n in picked])
 
 
-def train_room(room_id: int, embedder: Embedder) -> Optional[dict]:
+def train_room(room_id: int, embedder: Embedder, class_names: Optional[list[str]] = None) -> Optional[dict]:
     """Fit and activate a new head. Returns the metrics, or None if not enough tags."""
     with session() as s:
         room = s.get(Room, room_id)
@@ -196,16 +242,30 @@ def train_room(room_id: int, embedder: Embedder) -> Optional[dict]:
             return None
         stored = get_setting(s, f"machine:{room_id}") or {}
         profiles = [np.array(stored[k]["top"]) for k in ("on", "off") if stored.get(k)]
-        X, y, groups = build_dataset(labels, embedder, baseline=room.baseline,
+        scores: list = []
+        X, y, groups = build_dataset(labels, embedder, baseline=room.baseline, scores_out=scores,
                                      profiles=profiles if len(profiles) == 2 else None)
         if len(np.unique(y)) < 2:
             return None
         alert_idx = [CLASSES.index(c) for c in room.alert_classes if c in CLASSES]
         metrics = grouped_metrics(X, y, groups, alert_idx)
         metrics["per_class"] = {CLASSES[i]: int(n) for i, n in enumerate(np.bincount(y, minlength=len(CLASSES))) if n}
+        head = _fit_head(X, y, groups)
+        names = class_names or getattr(embedder, "class_names", None)
+        if names:
+            general = np.array([FallbackMapper(names).probs(s_) for s_ in scores])
+            head.proven, tested = prove(X, y, groups, general)
+            if tested:
+                # Report what the room really runs: both models together.
+                metrics["alert_recall"], metrics["alert_precision"] = (tested["together"]["recall"],
+                                                                       tested["together"]["precision"])
+                metrics["false_alert_windows"], metrics["missed_alert_windows"] = (tested["together"]["false"],
+                                                                                   tested["together"]["missed"])
+                metrics["tested"] = tested
+            metrics["proven"] = [CLASSES[i] for i in np.flatnonzero(head.proven)]
         version = room.model_version + 1
         path = head_path(room_id, version)
-        _fit_head(X, y, groups).save(path)
+        head.save(path)
         s.add(ModelVersion(room_id=room_id, version=version, path=str(path),
                            n_labels=len(labels), metrics=metrics))
         for lab in labels:
