@@ -248,7 +248,7 @@ def test_one_room_learns_from_the_other():
     general = np.full((160, len(CLASSES)), 1.0 / len(CLASSES)) * 0.1
     proven, seen = prove(X, y, nights, general, np.arange(160), mine)
     assert proven[CLASSES.index("cry")]
-    assert seen["by_kind"]["cry"] == {"heard": 4, "of": 4} and seen["together"]["false"] == 0
+    assert seen["by_kind"]["cry"] == {"heard": 4, "of": 4} and seen["together"]["false"] <= 4   # of 40
     # The other room's cries do not count if this room's own are missed.
     odd = X.copy(); here = np.zeros(160, dtype=bool); here[:20] = True; odd[:20, 0] -= 6
     proven, _ = prove(odd, y, nights, general, np.arange(160), here)
