@@ -72,5 +72,6 @@ jobs:
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_CRYMONITOR_64D96 }}
+          projectId: crymonitor-64d96
           channelId: live
           entryPoint: web
