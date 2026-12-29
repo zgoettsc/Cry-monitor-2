@@ -83,10 +83,17 @@ def should_notify(prefs: UserRoomPrefs, *, room_sensitivity: float, shadow_mode:
 
 # ---------- per-type rules: which sounds alert this person, and during which hours ----------
 
+# How many seconds of a sound, within about a minute, it takes to alert. Types not
+# listed use the person's "alert after" time for the room. Calls and screams are
+# short: "Daddy!" lasts a second or two, so they could never reach a time that
+# suits crying.
+QUICK_KINDS = {"calling": 3, "scream": 3}
+
+
 def default_class_rules(room_alert_classes) -> dict:
     from ..config import CLASSES, DEFAULT_ALERT_CLASSES
     on = set(room_alert_classes or ()) | set(DEFAULT_ALERT_CLASSES)
-    return {c: {"enabled": c in on, "start": None, "end": None}
+    return {c: {"enabled": c in on, "start": None, "end": None, "seconds": QUICK_KINDS.get(c)}
             for c in CLASSES if c not in ("background", "other")}
 
 
@@ -96,7 +103,8 @@ def merged_class_rules(stored: Optional[dict], room_alert_classes) -> dict:
     for cls, r in (stored or {}).items():
         if cls in rules and isinstance(r, dict):
             rules[cls] = {"enabled": bool(r.get("enabled", False)),
-                          "start": r.get("start") or None, "end": r.get("end") or None}
+                          "start": r.get("start") or None, "end": r.get("end") or None,
+                          "seconds": r.get("seconds") or QUICK_KINDS.get(cls)}
     return rules
 
 

@@ -472,8 +472,13 @@ def create_app(pipeline=None) -> FastAPI:
                 for t in (start, end):
                     if t is not None and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
                         raise HTTPException(422, "Times look like 19:00")
+                seconds = r.get("seconds")
+                if seconds is not None and not (isinstance(seconds, (int, float)) and 1 <= seconds <= 120):
+                    raise HTTPException(422, "A sound's alert time is 1 to 120 seconds")
                 clean[cls] = {"enabled": bool(r.get("enabled")), "start": start if end else None,
                               "end": end if start else None}
+                if seconds is not None:
+                    clean[cls]["seconds"] = int(seconds)
             set_setting(db, f"class_rules:{user.id}:{room_id}", clean)
         db.commit()
         if pipeline is not None:

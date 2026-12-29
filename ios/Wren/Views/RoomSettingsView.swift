@@ -48,12 +48,13 @@ struct RoomSettingsView: View {
                         ForEach(SoundClass.all.filter { prefs.wrappedValue.classRules?[$0] != nil }, id: \.self) { cls in
                             ClassRuleEditor(cls: cls, rule: Binding(
                                 get: { prefs.wrappedValue.classRules?[cls] ?? ClassRule(enabled: false) },
-                                set: { prefs.wrappedValue.classRules?[cls] = $0 }))
+                                set: { prefs.wrappedValue.classRules?[cls] = $0 }),
+                                usual: prefs.wrappedValue.minDurationS)
                         }
                     } header: {
                         Text("What alerts me, and when")
                     } footer: {
-                        Text("Switch a sound on to be alerted for it. Set hours to limit it, for example talking only from bedtime to morning. Each person sets their own.")
+                        Text("Switch a sound on to be alerted for it. Set hours to limit it, for example talking only from bedtime to morning. Short sounds within a minute add up, so three quick calls count together. Each person sets their own.")
                     }
                 }
 
@@ -258,6 +259,7 @@ struct RoomSettingsView: View {
             body["class_rules"] = rules.mapValues { r -> [String: Any] in
                 var d: [String: Any] = ["enabled": r.enabled]
                 if let start = r.start, let end = r.end { d["start"] = start; d["end"] = end }
+                if let seconds = r.seconds { d["seconds"] = seconds }
                 return d
             }
         }
@@ -327,6 +329,10 @@ struct ScheduleEditor: View {
 struct ClassRuleEditor: View {
     let cls: String
     @Binding var rule: ClassRule
+    /// The room's "Alert after" time, used when this sound has none of its own.
+    var usual = 10
+
+    private var seconds: Int { rule.seconds ?? usual }
 
     private var limited: Bool { rule.start != nil && rule.end != nil }
 
@@ -339,6 +345,9 @@ struct ClassRuleEditor: View {
                 }
             }
             if rule.enabled {
+                Stepper("After \(seconds) second\(seconds == 1 ? "" : "s") in a minute", value: Binding(
+                    get: { seconds }, set: { rule.seconds = $0 }), in: 1...120, step: seconds < 20 ? 1 : 5)
+                    .font(.system(size: 15))
                 Picker("Hours", selection: Binding(
                     get: { limited },
                     set: { on in
