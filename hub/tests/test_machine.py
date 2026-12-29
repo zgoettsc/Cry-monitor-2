@@ -268,3 +268,47 @@ def test_saved_model_keeps_its_yes_or_no_question(tmp_path):
     only_talk = _fit_head(X[40:], np.where(np.arange(40) < 20, CLASSES.index("talking"), CLASSES.index("cough")))
     only_talk.save(tmp_path / "n.npz")
     assert Head.load(tmp_path / "n.npz").gate is None       # nothing to alert for has been tagged yet
+
+
+def test_a_daytime_fan_never_takes_the_place_of_the_sound_machine():
+    rng = np.random.default_rng(21)
+    t = both(rng)
+    real = t.on.dbfs
+    feed(t, sound_machine(20, rng, 0.002))
+    fan = sound_machine(31, rng, 0.02)                    # steady, 8 dB below the machine
+    for _ in range(60):                                   # five hours of it by day
+        feed(t, fan)
+        t.settle(night=False)
+    assert abs(t.on.dbfs - real) < 0.5 and t.is_on is False
+    for _ in range(12):                                   # an hour by night is not enough either
+        feed(t, fan)
+        t.settle(night=True)
+    assert abs(t.on.dbfs - real) < 0.5
+    assert [s for _, s in feed(t, sound_machine(20, rng, 0.05))] == ["on"]      # the real one is still known
+    for _ in range(30):                                   # turned down for good: learned within a night
+        feed(t, fan)
+        t.settle(night=True)
+    assert t.on.dbfs < real - 5
+
+
+def test_a_damaged_machine_level_is_found_again_from_past_audio(hub):
+    from crymonitor.db import Room, get_setting, session, set_setting
+    pipe, clock, _ = hub
+    rng = np.random.default_rng(22)
+    good = both(rng)
+    bad = MachineTracker(on=describe(np.stack(windows(sound_machine(30, rng, 0.02))), -34.0), off=good.off)
+    with session() as s:
+        s.add(Room(id=1, name="Bedroom"))
+        set_setting(s, "machine:1", bad.to_json())
+        s.commit()
+    pipe.refresh()
+    for lev, mins in ((0.002, 180), (0.05, 300), (0.02, 60)):        # quiet, a night of the machine, a fan
+        pcm = (np.clip(sound_machine(900, rng, lev), -1, 1) * 32767).astype(np.int16)
+        for _ in range(mins // 15):
+            pipe.store.append(1, pcm, clock.t)
+            clock.t += 900
+    pipe._learn_from_the_past()
+    on = pipe.rooms[1].machine.on
+    assert abs(float(np.mean(on.typical - good.on.typical))) < 1.5
+    with session() as s:
+        assert get_setting(s, "machine_rules:1", 0) == 2
