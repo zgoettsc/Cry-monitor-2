@@ -174,6 +174,17 @@ final class HubClient {
         try await raw("GET", "rooms/\(room)/audio", query: ["start": String(start), "end": String(end)])
     }
 
+    /// The hub's own copy of a tagged clip, kept after the rolling recording is gone.
+    func labelAudio(_ id: Int) async throws -> Data {
+        let base = try await baseURL()
+        let req = try makeRequest(base: base, method: "GET", path: "labels/\(id)/audio", query: [:], body: nil)
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw HubError(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, message: "That clip could not be played.")
+        }
+        return data
+    }
+
     /// Every tagged clip as one zip, saved where the share sheet can reach it.
     func exportTags() async throws -> URL {
         let base = try await baseURL()

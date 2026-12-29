@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+import soundfile as sf
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
@@ -28,7 +29,7 @@ from ..db import (Event, Invite, Label, ModelVersion, Node, PushDevice, Room, Tr
 from ..detect import levels
 from ..detect import train as trainer
 from ..detect.alerts import merged_class_rules
-from ..detect.second_ear import SecondEar, forget_key, save_key
+from ..detect.second_ear import SETTLED_KEY, SecondEar, forget_key, save_key
 from . import auth
 from .auth import current_user, owner
 
@@ -65,6 +66,10 @@ class LabelIn(BaseModel):
     start_ts: float
     end_ts: float
     cls: str
+
+class SettleIn(BaseModel):
+    cls: str = Field(pattern=f"^({'|'.join(CLASSES)})$")
+
 
 class MySettingsIn(BaseModel):
     # Minutes a room may be offline or silent before this person is told. 0 = never.
@@ -846,6 +851,34 @@ def create_app(pipeline=None) -> FastAPI:
         if not ear.start():
             raise HTTPException(409, "Already running, or no key has been entered")
         return ear.status()
+
+    @app.post("/system/second-ear/settle/{label_id}")
+    def second_ear_settle(label_id: int, body: SettleIn, _: User = Depends(owner), db: Session = Depends(get_db)):
+        """The person listened again: keep the tag or correct it. Their answer is
+        final. Once none are left, the rooms learn from any corrections."""
+        lab = db.get(Label, label_id)
+        if lab is None:
+            raise HTTPException(404, "That tag is gone")
+        if lab.cls != body.cls:
+            lab.cls, lab.trained_version = body.cls, 0
+            for ev in db.query(Event).filter(Event.room_id == lab.room_id, Event.start_ts >= lab.start_ts - 0.5,
+                                             Event.end_ts <= lab.end_ts + 0.5).all():
+                ev.reviewed_correct = ev.cls == body.cls
+        set_setting(db, SETTLED_KEY, sorted(set(get_setting(db, SETTLED_KEY) or []) | {label_id}))
+        db.commit()
+        if not ear.disagreements(db) and db.query(Label).filter(Label.trained_version == 0).count():
+            rooms = [r.id for r in db.query(Room).filter(Room.model_version > 0).all()]
+            threading.Thread(target=lambda: [run_training(r) for r in rooms], daemon=True).start()
+        return ear.status()
+
+    @app.get("/labels/{label_id}/audio")
+    def label_audio(label_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+        """The tag's own copy of the sound, which outlives the rolling recording."""
+        lab = db.get(Label, label_id)
+        if lab is None or not lab.audio_path or not Path(lab.audio_path).exists():
+            raise HTTPException(404, "That audio is no longer stored")
+        pcm, rate = sf.read(lab.audio_path, dtype="int16")
+        return Response(wav_bytes(pcm, rate), media_type="audio/wav")
 
     @app.post("/system/second-ear/stop")
     def second_ear_stop(_: User = Depends(owner)):

@@ -118,3 +118,32 @@ def test_request_shape_and_answer_reading(monkeypatch):
 def test_keys_are_hidden_in_reports():
     from crymonitor.diagnostics import scrub
     assert "sk-" not in scrub("key sk-proj-abcdefghijklmnopqrstuvwxyz1234")
+
+
+def test_a_second_listen_settles_where_they_differ(api):  # noqa: F811
+    """Only alert-or-not differences are asked about; the person's answer is
+    kept, changes the tag only if they change it, and is not asked again."""
+    from crymonitor.db import set_setting
+    c, *_ = api
+    h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
+    _tags()
+    with session() as s:
+        set_setting(s, se.RESULTS_KEY, {"1": {"kind": "scream", "sure": 1, "heard": ""},        # both alert: fine
+                                        "2": {"kind": "talking", "sure": 1, "heard": "a chat"},
+                                        "3": {"kind": "calling", "sure": 1, "heard": "Daddy"}})
+        s.query(Label).update({Label.trained_version: 1})
+        s.commit()
+    def left():
+        return [d["id"] for d in c.get("/system/second-ear", headers=h).json()["disagreements"]]
+    assert left() == [2, 3]
+    audio = c.get("/labels/3/audio", headers=h)
+    assert audio.status_code == 200 and audio.content[:4] == b"RIFF"
+    assert c.get("/labels/3/audio").status_code == 401
+    assert c.post("/system/second-ear/settle/2", json={"cls": "calling"}, headers=h).status_code == 200    # kept
+    assert left() == [3]
+    assert c.post("/system/second-ear/settle/3", json={"cls": "nonsense"}, headers=h).status_code == 422
+    c.post("/system/second-ear/settle/3", json={"cls": "calling"}, headers=h)
+    assert left() == []
+    with session() as s:
+        two, three = s.get(Label, 2), s.get(Label, 3)
+        assert (two.cls, two.trained_version) == ("calling", 1) and (three.cls, three.trained_version) == ("calling", 0)

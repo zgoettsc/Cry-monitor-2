@@ -65,7 +65,15 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
 
     func playClip(room: Int, start: Double, end: Double) async throws {
         stopClip()
-        let data = try await HubClient.shared.audio(room: room, start: start, end: end)
+        try play(try await HubClient.shared.audio(room: room, start: start, end: end))
+    }
+
+    func playTag(_ id: Int) async throws {
+        stopClip()
+        try play(try await HubClient.shared.labelAudio(id))
+    }
+
+    private func play(_ data: Data) throws {
         activateSession()
         let p = try AVAudioPlayer(data: data)
         p.delegate = self
