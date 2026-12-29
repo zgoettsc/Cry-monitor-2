@@ -357,3 +357,38 @@ def test_pauses_inside_a_tag_are_not_taught_as_the_tagged_sound(hub, tmp_path):
     faint = Label(room_id=1, start_ts=clock.t, end_ts=clock.t + 6, cls="whimper", audio_path=str(quiet))
     _, y2, _ = trainer.build_dataset([faint], pipe.embedder, baseline=profile)
     assert set(y2) == {CLASSES.index("whimper")}
+
+
+def _calls(pipe, clock, rng, n, gap):
+    """n short bursts with `gap` seconds of only the sound machine between them."""
+    for _ in range(n):
+        feed(pipe, clock, 1, sound_machine(4, rng) + np.pad(cry(1.2, level=0.15), (SR, SR * 4 - SR - int(1.2 * SR))))
+        feed(pipe, clock, 1, sound_machine(gap, rng))
+
+
+def test_short_calls_close_together_add_up_to_one_alert(hub):
+    """"Daddy! ... Daddy! ... Daddy!" is several short sounds. Each is too short
+    to alert; together, within a minute, they must. One alert, not one per call."""
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    rng = np.random.default_rng(21)
+    _set_rules(pipe, {"cry": {"enabled": True, "seconds": 4}})
+    feed(pipe, clock, 1, sound_machine(60, rng))
+    _calls(pipe, clock, rng, 1, 90)
+    assert pusher.sent == []                              # a single short one: nothing
+    _calls(pipe, clock, rng, 2, 90)
+    assert pusher.sent == []                              # short ones far apart: nothing
+    _calls(pipe, clock, rng, 5, 5)
+    assert len(_events()) == 8 and len(pusher.sent) == 1  # a run of them: one alert
+
+
+def test_a_long_cry_still_needs_its_own_time(hub):
+    pipe, clock, pusher = hub
+    _setup(pipe)                                          # "alert after" 5 seconds
+    rng = np.random.default_rng(22)
+    feed(pipe, clock, 1, sound_machine(60, rng))
+    feed(pipe, clock, 1, sound_machine(6, rng) + np.pad(cry(3), (SR, 2 * SR)))
+    feed(pipe, clock, 1, sound_machine(70, rng))
+    assert pusher.sent == []
+    feed(pipe, clock, 1, sound_machine(20, rng) + cry(20))
+    assert len(pusher.sent) == 1

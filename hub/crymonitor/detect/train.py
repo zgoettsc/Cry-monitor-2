@@ -28,7 +28,7 @@ from .classifier import (EARNED_NIGHTS, EARNED_RECALL, EARNED_WINDOWS, GUARDED, 
 
 log = logging.getLogger(__name__)
 MIN_LABELS = 8
-TRAINING_RULES = 3       # raise when training changes enough that every room should be refitted
+TRAINING_RULES = 4       # raise when training changes enough that every room should be refitted
 
 
 def fit_softmax(X: np.ndarray, y: np.ndarray, n_classes: int, l2: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
@@ -108,7 +108,15 @@ def prove(X: np.ndarray, y: np.ndarray, groups: np.ndarray, general: np.ndarray)
         tp, fp, fn = int((real & heard).sum()), int((~real & heard).sum()), int((real & ~heard).sum())
         return {"recall": round(tp / (tp + fn), 3) if tp + fn else None,
                 "precision": round(tp / (tp + fp), 3) if tp + fp else None, "false": fp, "missed": fn}
-    return proven, {"general": score(heard_general[ok]), "room": score(heard_room[ok]),
+    # Each kind on its own: how much of it was heard as something to alert for.
+    heard = np.zeros(len(y), dtype=bool)
+    heard[ok] = both[:, guarded].sum(axis=1) >= ALERT_AT
+    by_kind = {CLASSES[i]: {"heard": int((heard & ok & (y == i)).sum()), "of": int((ok & (y == i)).sum())}
+               for i in guarded if (ok & (y == i)).any()}
+    # ...and what else was mistaken for one of them.
+    mistaken = {CLASSES[i]: int((heard & (y == i)).sum()) for i in range(len(CLASSES))
+                if i not in guarded and (heard & (y == i)).any()}
+    return proven, {"by_kind": by_kind, "mistaken": mistaken, "general": score(heard_general[ok]), "room": score(heard_room[ok]),
                     "together": score(both[:, guarded].sum(axis=1) >= ALERT_AT)}
 
 

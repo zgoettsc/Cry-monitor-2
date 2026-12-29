@@ -232,6 +232,9 @@ struct ClassRule: Codable, Equatable {
     var enabled: Bool
     var start: String?     // "19:00"; nil with `end` nil means all day
     var end: String?
+    /// Seconds of this sound, within about a minute, before it alerts.
+    /// nil = the room's "Alert after" time (or an older hub).
+    var seconds: Int?
 }
 
 struct ModelMetrics: Codable, Equatable {

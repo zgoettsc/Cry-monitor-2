@@ -122,12 +122,18 @@ def test_full_flow(api):
 
     # Per-type alert rules: defaults, then talking only after bedtime.
     rules = c.get(f"/rooms/{rid}/prefs", headers=h).json()["class_rules"]
-    assert rules["cry"] == {"enabled": True, "start": None, "end": None}
+    assert rules["cry"] == {"enabled": True, "start": None, "end": None, "seconds": None}
     assert rules["calling"]["enabled"] and not rules["talking"]["enabled"] and "background" not in rules
     put = c.put(f"/rooms/{rid}/prefs", headers=h, json={"class_rules": {
         "talking": {"enabled": True, "start": "19:00", "end": "07:00"}}}).json()
-    assert put["class_rules"]["talking"] == {"enabled": True, "start": "19:00", "end": "07:00"}
+    assert put["class_rules"]["talking"] == {"enabled": True, "start": "19:00", "end": "07:00", "seconds": None}
     assert put["class_rules"]["cry"]["enabled"]                     # untouched types keep their default
+    assert put["class_rules"]["calling"]["seconds"] == 3            # a call is short, so it alerts sooner
+    put = c.put(f"/rooms/{rid}/prefs", headers=h, json={"class_rules": {
+        "calling": {"enabled": True, "seconds": 2}}}).json()
+    assert put["class_rules"]["calling"]["seconds"] == 2
+    assert c.put(f"/rooms/{rid}/prefs", headers=h, json={"class_rules": {
+        "calling": {"enabled": True, "seconds": 0}}}).status_code == 422
     assert c.put(f"/rooms/{rid}/prefs", headers=h, json={"class_rules": {
         "talking": {"enabled": True, "start": "7pm", "end": "07:00"}}}).status_code == 422
     r = c.post(f"/events/{ev_snore['id']}/review", json={"correct": False, "cls": "moan"}, headers=h).json()

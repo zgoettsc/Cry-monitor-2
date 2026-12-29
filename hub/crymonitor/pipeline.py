@@ -11,6 +11,7 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -62,7 +63,9 @@ class OpenEvent:
     peak_dbfs: float = -120.0
     peak_novelty: float = 0.0
     alert_seconds_at: dict = field(default_factory=lambda: {t: 0.0 for t in SENS_STEPS})
-    user_seconds: dict = field(default_factory=dict)   # user_id -> seconds that scored for that person's own rules
+    # user_id -> how far this sound has got toward an alert for that person (1 = there).
+    # Each type counts at its own pace: a second of calling out is worth more than one of crying.
+    progress: dict = field(default_factory=dict)
     sent: dict = field(default_factory=dict)        # user_id -> last push ts
     pushed: set = field(default_factory=set)        # users who have had a real alert for this event
     muted: set = field(default_factory=set)         # users who pressed "Not a cry"
@@ -99,10 +102,17 @@ class RoomState:
     health_sent: set = field(default_factory=set)   # (user id, state, incident start) already notified
     # user_id -> (probability bar, time zone, per-type rules), reloaded with the room
     user_rules: dict = field(default_factory=dict)
+    min_seconds: dict = field(default_factory=dict)    # user_id -> their "alert after" time for this room
+    # Progress from sounds that have just ended, so that short calls with pauses
+    # between them add up: user_id -> [(when, amount)].
+    recent_progress: dict = field(default_factory=dict)
+    last_alert: dict = field(default_factory=dict)     # user_id -> when this room last alerted them
     machine: MachineTracker = field(default_factory=MachineTracker)    # sound machine on or off
     open_db: float = OPEN_NOVELTY_DB   # dB above the sound machine that starts a clip (per room)
 
 
+ADD_UP_S = 60.0                # separate sounds this close together count toward the same alert
+ALERT_GAP_S = 60.0             # never two alerts for a room closer than this, however many sounds there are
 SILENT_AFTER_S = 10.0          # this long of exact-zero audio means the microphone is not delivering
 HEALTH_CHECK_EVERY_S = 15.0
 HEALTH_TEXT = {"offline": "Monitor offline for {m} minutes. This room is not being listened to.",
@@ -162,14 +172,15 @@ class Pipeline:
                              room.id, want, st.open_db)
                     st.open_db = want
                 st.clf.load_version(room.model_version)
-                rules = {}
+                rules, seconds = {}, {}
                 for user in s.query(User).all():
                     prefs = s.get(UserRoomPrefs, (user.id, room.id))
                     sens = prefs.sensitivity if prefs and prefs.sensitivity is not None else room.sensitivity
                     stored = get_setting(s, f"class_rules:{user.id}:{room.id}")
                     rules[user.id] = (alert_probability_threshold(sens), user.timezone,
                                       merged_class_rules(stored, room.alert_classes))
-                st.user_rules = rules
+                    seconds[user.id] = prefs.min_duration_s if prefs else 10
+                st.user_rules, st.min_seconds = rules, seconds
             live_ids = {r.id for r in s.query(Room.id).all()}
             for rid in list(self.rooms):
                 if rid not in live_ids:
@@ -501,7 +512,10 @@ class Pipeline:
                 for uid, (bar, tz, rules) in st.user_rules.items():
                     on = active_classes(rules, local_time(end_ts, tz))
                     if on and float(sum(probs[CLASSES.index(c)] for c in on)) >= bar:
-                        ev.user_seconds[uid] = ev.user_seconds.get(uid, 0.0) + hop
+                        kind = max(on, key=lambda c: probs[CLASSES.index(c)])
+                        step = hop / float(rules[kind].get("seconds") or st.min_seconds.get(uid, 10))
+                        ev.progress[uid] = ev.progress.get(uid, 0.0) + step
+                        st.recent_progress.setdefault(uid, deque()).append((end_ts, step, ev.id))
                 self._consider_alerts(st, ev, end_ts)
             if end_ts - ev.last_active_ts >= CLOSE_GAP_S:
                 self._close_event(st, ev)
@@ -563,12 +577,22 @@ class Pipeline:
                     s.flush()
                 sens = prefs.sensitivity if prefs.sensitivity is not None else st.sensitivity
                 bar = round(alert_probability_threshold(sens), 3)
+                # This sound's own progress, plus that of others in the last minute.
+                past = st.recent_progress.get(user.id) or deque()
+                while past and now - past[0][0] > ADD_UP_S:
+                    past.popleft()
+                got = ev.progress.get(user.id, 0.0) + sum(a for _, a, eid in past if eid != ev.id)
                 d = should_notify(prefs, room_sensitivity=st.sensitivity, shadow_mode=st.shadow,
-                                  alert_seconds_at={bar: ev.user_seconds.get(user.id, 0.0)},
+                                  alert_seconds_at={bar: (got + 1e-6) * prefs.min_duration_s},
                                   now=now, tz=user.timezone,
                                   last_sent=ev.sent.get(user.id))
                 if d.reason in ("too_short", "disabled", "already_sent"):
                     continue
+                if user.id not in ev.sent and now - st.last_alert.get(user.id, 0.0) < ALERT_GAP_S:
+                    ev.would_alert = True        # part of what they were just told about
+                    continue
+                st.last_alert[user.id] = now
+                past.clear()
                 # From here the sound itself qualified; anything else is a suppression.
                 ev.would_alert = True
                 if not d.notify:
