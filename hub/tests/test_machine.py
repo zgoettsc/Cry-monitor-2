@@ -213,3 +213,16 @@ def test_calling_out_is_protected_too():
     room, general = np.zeros(n), np.zeros(n)
     room[bg], general[call], general[bg] = 1.0, 0.7, 0.3
     assert with_safety_net(head, room, general)[call] == 0.7
+
+
+def test_a_deaf_general_model_does_not_hold_back_a_proven_room_model():
+    from crymonitor.detect.classifier import Head, with_safety_net
+    n = len(CLASSES)
+    c, t = CLASSES.index("cry"), CLASSES.index("talking")
+    head = Head(np.zeros((1, n)), np.zeros(n), np.zeros(1), np.ones(1), counts=np.full(n, 99),
+                nights=np.full(n, 5), proven=np.ones(n, dtype=bool))
+    room, general = np.zeros(n), np.zeros(n)
+    room[c], room[t], general[t] = 0.8, 0.2, 1.0
+    assert abs(with_safety_net(head, room, general)[c] - 0.8) < 1e-9
+    room[c], room[t], general[c], general[t] = 0.1, 0.9, 0.9, 0.1
+    assert with_safety_net(head, room, general)[c] < 0.4             # it can still quiet a false alarm

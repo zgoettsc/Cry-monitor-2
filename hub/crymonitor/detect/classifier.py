@@ -163,14 +163,17 @@ def with_safety_net(head: Head, head_p: np.ndarray, general_p: np.ndarray) -> np
 
     For cry, scream and calling out the result is never below the general model's score
     until the room's model has earned the right to lower it; after that the
-    general score still carries 30% of the weight. Every other class comes
+    general score still carries 30% of the weight when it is the higher one. Every other class comes
     from the room's model, scaled into what is left.
     """
     out = np.array(head_p, dtype=np.float64)
     guarded = [CLASSES.index(c) for c in GUARDED]
     for c, i in zip(GUARDED, guarded):
         if head.earned(c):
-            out[i] = 0.7 * head_p[i] + 0.3 * general_p[i]
+            # It may talk the general model down, but a general model that heard
+            # nothing must not talk it down: in real bedrooms, over a sound
+            # machine, the general one missed over 90% of the crying.
+            out[i] = max(head_p[i], 0.7 * head_p[i] + 0.3 * general_p[i])
         else:
             out[i] = max(head_p[i], general_p[i])
     g = float(out[guarded].sum())
