@@ -13,7 +13,7 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.0.19"
+VERSION = "2.0.20"
 
 # Sound classes the model predicts. Order is the model's output order.
 CLASSES = (

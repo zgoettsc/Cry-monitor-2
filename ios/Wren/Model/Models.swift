@@ -179,6 +179,30 @@ struct RoomLevels: Codable {
     var defaultTriggerDb: Double
 }
 
+/// How an outside AI's blind answers compare with the family's tags.
+struct SecondEarMarks: Codable {
+    struct Kind: Codable {
+        var clips: Int
+        var same: Int
+    }
+    var clips: Int
+    var same: Int
+    var alertCaught: Int
+    var alertMissed: Int
+    var alertFalse: Int
+    var kinds: [String: Kind]
+}
+
+struct SecondEarStatus: Codable {
+    var hasKey: Bool
+    var running: Bool
+    var waiting: Int
+    var cost: Double
+    var model: String
+    var message: String?
+    var result: SecondEarMarks?
+}
+
 /// Reply to answering several sounds at once.
 struct AnswerManyResponse: Codable {
     var events: [SoundEvent]

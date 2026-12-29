@@ -174,6 +174,21 @@ final class HubClient {
         try await raw("GET", "rooms/\(room)/audio", query: ["start": String(start), "end": String(end)])
     }
 
+    /// Every tagged clip as one zip, saved where the share sheet can reach it.
+    func exportTags() async throws -> URL {
+        let base = try await baseURL()
+        var req = try makeRequest(base: base, method: "GET", path: "system/export-tags", query: [:], body: nil)
+        req.timeoutInterval = 180
+        let (temp, resp) = try await session.download(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw HubError(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, message: "The hub could not make the file. Is it updated?")
+        }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("wren-tagged-clips.zip")
+        try? FileManager.default.removeItem(at: out)
+        try FileManager.default.moveItem(at: temp, to: out)
+        return out
+    }
+
     func liveURL(room: Int) async throws -> URL {
         let base = try await baseURL()
         var comps = URLComponents(url: base.appendingPathComponent("rooms/\(room)/live"), resolvingAgainstBaseURL: false)!

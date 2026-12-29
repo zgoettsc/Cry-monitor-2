@@ -28,6 +28,7 @@ from ..db import (Event, Invite, Label, ModelVersion, Node, PushDevice, Room, Tr
 from ..detect import levels
 from ..detect import train as trainer
 from ..detect.alerts import merged_class_rules
+from ..detect.second_ear import SecondEar, forget_key, save_key
 from . import auth
 from .auth import current_user, owner
 
@@ -104,6 +105,10 @@ class ReviewClearIn(BaseModel):
 class RemoteIn(BaseModel):
     tunnel_token: str
     public_url: str
+
+class SecondEarKeyIn(BaseModel):
+    api_key: str = Field(min_length=20, max_length=400)
+
 
 class MeIn(BaseModel):
     name: Optional[str] = None
@@ -255,6 +260,8 @@ def create_app(pipeline=None) -> FastAPI:
     """Build the API. `pipeline` is the live Pipeline (None in some tests)."""
     app = FastAPI(title="Wren hub", version=VERSION)
     train_lock = threading.Lock()
+    ear = SecondEar()
+    app.state.second_ear = ear
 
     def hub_info(db: Session) -> dict:
         hub_id = ensure_hub_id(db)
@@ -807,6 +814,43 @@ def create_app(pipeline=None) -> FastAPI:
                 "audio_retention_hours": settings.audio_retention_hours,
                 "started_at": diagnostics_started(),
                 "firmware_version": _fw_version()}
+
+    @app.get("/system/export-tags")
+    def export_tags(user: User = Depends(owner)):
+        """Every tagged clip in one file, for the owner to share where they choose."""
+        from starlette.background import BackgroundTask
+
+        from .. import export
+        path = export.build(pipeline, user.timezone)
+        return FileResponse(path, media_type="application/zip", filename="wren-tagged-clips.zip",
+                            background=BackgroundTask(lambda: path.unlink(missing_ok=True)))
+
+    # A second opinion from an outside AI. Owner only, off until a key is entered.
+    @app.get("/system/second-ear")
+    def second_ear(_: User = Depends(owner)):
+        return ear.status()
+
+    @app.put("/system/second-ear/key")
+    def second_ear_key(body: SecondEarKeyIn, _: User = Depends(owner)):
+        save_key(body.api_key)
+        return ear.status()
+
+    @app.delete("/system/second-ear/key")
+    def second_ear_forget(_: User = Depends(owner)):
+        ear.stop()
+        forget_key()
+        return ear.status()
+
+    @app.post("/system/second-ear/start")
+    def second_ear_start(_: User = Depends(owner)):
+        if not ear.start():
+            raise HTTPException(409, "Already running, or no key has been entered")
+        return ear.status()
+
+    @app.post("/system/second-ear/stop")
+    def second_ear_stop(_: User = Depends(owner)):
+        ear.stop()
+        return ear.status()
 
     @app.get("/me/settings")
     def my_settings(user: User = Depends(current_user), db: Session = Depends(get_db)):
