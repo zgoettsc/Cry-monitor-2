@@ -1,0 +1,178 @@
+"""The sound machine is on only while the children sleep. The hub must know
+which state a room is in, switch within seconds, never take a voice for the
+machine, and ask for review only about sounds from when it was on."""
+import numpy as np
+
+from crymonitor.audio.features import MelBands
+from crymonitor.audio.machine import MachineTracker, describe, two_backgrounds, was_on
+from crymonitor.config import CLASSES
+from crymonitor.detect.train import pick_profile, thin
+from crymonitor.protocol import build_heartbeat, parse
+
+from .conftest import SR, cry, sound_machine
+from .conftest import feed as push
+
+MEL = MelBands(SR)
+
+
+def windows(x):
+    return [MEL.frames_db(x[i:i + SR]).mean(axis=0) for i in range(0, x.size - SR + 1, SR // 2)]
+
+
+def level(x):
+    return float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9))
+
+
+def both(rng):
+    on, off = sound_machine(30, rng, 0.05), sound_machine(30, rng, 0.002)
+    return MachineTracker(on=describe(np.stack(windows(on)), level(on)),
+                          off=describe(np.stack(windows(off)), level(off)))
+
+
+def feed(t, x, voice=False):
+    """[(seconds, state)] for each switch reported."""
+    return [((i + 2) / 2, s) for i, b in enumerate(windows(x)) if (s := t.update(b, level(x), voice))]
+
+
+def test_switches_are_seen_within_seconds():
+    rng = np.random.default_rng(3)
+    t = both(rng)
+    x = np.concatenate([sound_machine(30, rng, 0.05), sound_machine(40, rng, 0.002), sound_machine(30, rng, 0.05)])
+    got = feed(t, x)
+    assert [s for _, s in got] == ["on", "off", "on"]
+    assert got[1][0] - 30 <= 4 and got[2][0] - 70 <= 8
+
+
+def test_crying_with_the_machine_off_is_not_the_machine_and_does_not_hide_it():
+    rng = np.random.default_rng(4)
+    t = both(rng)
+    feed(t, sound_machine(20, rng, 0.002))
+    assert t.is_on is False
+    loud = sound_machine(60, rng, 0.002) + cry(60, level=0.2)
+    assert feed(t, loud, voice=True) == [] and t.is_on is False
+    assert feed(t, loud, voice=False) == [] and t.is_on is False      # even if it was misheard as "other"
+
+
+def test_crying_over_the_machine_does_not_look_like_off():
+    rng = np.random.default_rng(5)
+    t = both(rng)
+    feed(t, sound_machine(20, rng, 0.05))
+    assert t.is_on is True
+    assert feed(t, sound_machine(60, rng, 0.05) + cry(60, level=0.2), voice=True) == [] and t.is_on is True
+
+
+def test_backgrounds_are_learned_from_nothing_and_from_past_audio():
+    rng = np.random.default_rng(6)
+    t = MachineTracker()
+    for lev in (0.002, 0.05):
+        for _ in range(5):
+            feed(t, sound_machine(31, rng, lev))
+            t.settle()
+    assert t.knows_both() and t.is_on is True
+    again = MachineTracker.from_json(t.to_json())
+    assert again.knows_both() and abs(again.on.dbfs - t.on.dbfs) < 0.2
+    past = [describe(np.stack(windows(x)), level(x)) for lev in [0.05] * 8 + [0.002] * 12
+            for x in [sound_machine(5, rng, lev * rng.uniform(0.9, 1.1))]]
+    on, off = two_backgrounds(past)
+    assert on.dbfs - off.dbfs > 20
+    assert two_backgrounds(past[:8]) is None                          # one steady level: nothing to split
+
+
+def test_past_sounds_are_placed_by_their_quiet_moments():
+    assert was_on([-22.0] * 60 + [-5.0] * 60, -22, -50) is True
+    assert was_on([-50.0] * 60 + [-5.0] * 60, -22, -50) is False
+    assert was_on([-22.0] * 5, -22, -50) is None
+
+
+def test_hub_uses_the_right_background_at_once_and_does_not_log_the_machine(hub):
+    from crymonitor.db import Event, session
+    from crymonitor.db import Room
+    pipe, clock, _ = hub
+    with session() as s:
+        s.add(Room(id=1, name="Bedroom"))
+        s.commit()
+    pipe.refresh()
+    room_id = 1
+
+    def feeder(x):
+        push(pipe, clock, room_id, x)
+    rng = np.random.default_rng(8)
+    st = pipe.rooms[room_id]
+    t = both(rng)
+    st.machine.on, st.machine.off = t.on, t.off
+    feeder(sound_machine(40, rng, 0.002))
+    feeder(sound_machine(40, rng, 0.05))
+    feeder(sound_machine(20, rng, 0.05) + cry(20, level=0.2))
+    feeder(sound_machine(40, rng, 0.05))
+    feeder(sound_machine(40, rng, 0.002))
+    with session() as s:
+        evs = s.query(Event).filter(Event.end_ts > Event.start_ts).all()
+    assert len(evs) == 1 and evs[0].cls == "cry" and evs[0].machine_on is True
+    assert st.machine.is_on is False
+    # The quiet room is judged against itself, so a faint cry is heard straight away.
+    feeder(sound_machine(6, rng, 0.002) + cry(6, level=0.01))
+    assert st.event is not None
+
+
+def test_training_picks_the_background_a_tag_was_recorded_over():
+    rng = np.random.default_rng(9)
+    t = both(rng)
+    on, off = t.on.top, t.off.top
+    night = MEL.frames_db(sound_machine(10, rng, 0.05) + cry(10, level=0.2))
+    day = MEL.frames_db(sound_machine(10, rng, 0.002) + cry(10, level=0.2))
+    assert pick_profile(night, [on, off]) is on and pick_profile(day, [on, off]) is off
+    assert len(thin(list(range(600)), 50)) == 50 and thin([1, 2], 50) == [1, 2]
+
+
+def test_check_in_carries_mics_and_restart_reason_and_old_monitors_still_work():
+    old = parse(build_heartbeat("wren-a", -60, 9, "2.0.13"))
+    new = parse(build_heartbeat("wren-a", -60, 9, "2.0.14", more=(1, 2, 8)))
+    assert old.mics_ok is None and (new.mics_ok, new.mics_fitted, new.restart_reason) == (1, 2, 8)
+    assert old.fw_version == "2.0.13" and new.fw_version == "2.0.14"
+
+
+def test_looking_back_finds_both_states_and_places_old_sounds(hub):
+    from crymonitor.db import Event, Room, TracePoint, session
+    pipe, clock, _ = hub
+    with session() as s:
+        s.add(Room(id=1, name="Bedroom"))
+        s.commit()
+    pipe.refresh()
+    rng = np.random.default_rng(11)
+    t0 = clock.t
+    for lev in (0.002, 0.05, 0.002):                       # ten minutes each: off, on, off
+        x = sound_machine(600, rng, lev)
+        pipe.store.append(1, (x * 32767).astype(np.int16), clock.t)
+        with session() as s:
+            for i in range(600):
+                s.add(TracePoint(room_id=1, ts=int(clock.t) + i, dbfs=level(x), novelty=0.0))
+            s.commit()
+        clock.t += 600
+    clock.t += 61
+    with session() as s:
+        for at in (300, 900, 1500):
+            s.add(Event(room_id=1, start_ts=t0 + at, end_ts=t0 + at + 5, cls="cry", confidence=0.9))
+        s.commit()
+    found = pipe.find_backgrounds(1, hours=0.52, every_min=1)
+    assert found and found[0].dbfs - found[1].dbfs > 20
+    pipe.rooms[1].machine.on, pipe.rooms[1].machine.off = found
+    assert pipe.mark_past_events(1) == 3
+    with session() as s:
+        assert [e.machine_on for e in s.query(Event).order_by(Event.start_ts)] == [False, True, False]
+    assert pipe.mark_past_events(1) == 0
+
+
+def test_an_older_database_gains_the_new_column(tmp_path):
+    import sqlite3
+    from crymonitor import db as dbmod
+    url = tmp_path / "old.db"
+    dbmod.init_db(f"sqlite:///{url}")
+    con = sqlite3.connect(url)
+    con.execute("ALTER TABLE events DROP COLUMN machine_on")
+    con.execute("INSERT INTO rooms (id,name,shadow_mode,alert_classes,sensitivity,model_version,created_at) VALUES (1,'a',1,'[]',0.5,0,0)")
+    con.commit(); con.close()
+    dbmod.init_db(f"sqlite:///{url}")
+    with dbmod.session() as s:
+        s.add(dbmod.Event(room_id=1, start_ts=1, end_ts=2, machine_on=False))
+        s.commit()
+        assert s.query(dbmod.Event).one().machine_on is False

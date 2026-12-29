@@ -42,7 +42,7 @@ struct ListenView: View {
                             .font(.system(size: 17)).foregroundStyle(loud ? Theme.alertText : Theme.muted)
                     }
                 } else {
-                    Text("Only the sound machine").font(.system(size: 17)).foregroundStyle(Theme.muted)
+                    Text(room?.quietText ?? "Only the sound machine").font(.system(size: 17)).foregroundStyle(Theme.muted)
                 }
             }
             .padding(.horizontal, 22)
@@ -53,7 +53,7 @@ struct ListenView: View {
                 LevelBars(values: audio.levels.map(Double.init), color: barColor, height: 150)
                 VStack(spacing: 8) {
                     HStack {
-                        Text("Sound machine").foregroundStyle(Theme.muted)
+                        Text(room?.machineOn == false ? "Quiet room" : "Sound machine").foregroundStyle(Theme.muted)
                         Spacer()
                         Text(noveltyText).fontWeight(.semibold).foregroundStyle(Theme.text)
                     }

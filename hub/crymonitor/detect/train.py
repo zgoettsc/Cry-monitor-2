@@ -22,11 +22,12 @@ import soundfile as sf
 from scipy.optimize import minimize
 
 from ..config import CLASSES, settings
-from ..db import Label, ModelVersion, Room, now_ts, session
+from ..db import Label, ModelVersion, Room, get_setting, now_ts, session
 from .classifier import Embedder, Head, head_path
 
 log = logging.getLogger(__name__)
 MIN_LABELS = 8
+TRAINING_RULES = 2       # raise when training changes enough that every room should be refitted
 
 
 def fit_softmax(X: np.ndarray, y: np.ndarray, n_classes: int, l2: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
@@ -104,10 +105,29 @@ PRESENT_DB = 4.0     # at or above: the tagged sound is there (same bar that ope
 GAP_DB = 1.5         # below: nothing but the sound machine, kept as a "sound machine" example
 # In between is ambiguous and is left out.
 UNSORTED = ("background", "other")   # tags that describe the background itself are used whole
+MIN_BACKGROUND = 30  # sound-machine examples always allowed, however few other tags there are
+
+
+def pick_profile(frames: np.ndarray, profiles: list[np.ndarray]) -> np.ndarray:
+    """The background a tag was recorded over, out of the room's known ones
+    (sound machine on, sound machine off). A running machine never lets the
+    room fall below its own level, so it is the loudest profile that the tag's
+    quiet moments still reach."""
+    floor = np.percentile(frames, 20, axis=0)
+    fits = [p for p in profiles if float(np.median(floor - p)) > -6.0]
+    return max(fits, key=lambda p: float(np.mean(p))) if fits else min(profiles, key=lambda p: float(np.mean(p)))
+
+
+def thin(keep: list[int], limit: int) -> list[int]:
+    """At most `limit` of `keep`, spread evenly over it."""
+    if len(keep) <= limit:
+        return keep
+    return [keep[i] for i in np.linspace(0, len(keep) - 1, limit).round().astype(int)]
 
 
 def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Chicago",
-                  baseline: Optional[np.ndarray] = None
+                  baseline: Optional[np.ndarray] = None,
+                  profiles: Optional[list[np.ndarray]] = None
                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Embeddings, classes and nights for training.
 
@@ -122,12 +142,13 @@ def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Ch
     from ..audio.features import Baseline, FeatureExtractor
     zone = ZoneInfo(tz)
     fx = None
-    if baseline is not None and len(baseline):
-        fx = FeatureExtractor(settings.sample_rate, Baseline(bands_db=np.asarray(baseline, dtype=np.float64)))
-        if len(fx.mel.frames_db(np.zeros(settings.window_samples, dtype=np.float32))[0]) != len(baseline):
+    known = [np.asarray(p, dtype=np.float64) for p in (profiles or ([baseline] if baseline is not None else []))]
+    if known and len(known[0]):
+        fx = FeatureExtractor(settings.sample_rate, Baseline(bands_db=known[0]))
+        if len(fx.mel.frames_db(np.zeros(settings.window_samples, dtype=np.float32))[0]) != len(known[0]):
             fx = None
     bg = CLASSES.index("background")
-    xs, ys, gs = [], [], []
+    picked: list[tuple[np.ndarray, int, int]] = []       # (window, class, night)
     win = settings.window_samples
     for lab in labels:
         if lab.cls not in CLASSES or not lab.audio_path or not Path(lab.audio_path).exists():
@@ -142,17 +163,26 @@ def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Ch
         windows = [data[start:start + win] for start in range(0, data.size - win + 1, hop)]
         kinds = [cls] * len(windows)
         if fx is not None and lab.cls not in UNSORTED:
-            rise = [fx.novelty_of(fx.mel.frames_db(w).mean(axis=0)) for w in windows]
+            bands = [fx.mel.frames_db(w).mean(axis=0) for w in windows]
+            fx.baseline.bands_db = pick_profile(np.concatenate([fx.mel.frames_db(w) for w in windows]), known)
+            rise = [fx.novelty_of(b) for b in bands]
             if max(rise) >= PRESENT_DB:
                 kinds = [cls if r >= PRESENT_DB else bg if r < GAP_DB else None for r in rise]
         for w, kind in zip(windows, kinds):
-            if kind is None:
-                continue
-            emb, _ = embedder.run(w)
-            xs.append(emb); ys.append(kind); gs.append(night)
-    if not xs:
+            if kind is not None:
+                picked.append((w, kind, night))
+    if not picked:
         return np.zeros((0, 1024)), np.zeros(0, dtype=int), np.zeros(0, dtype=int)
-    return np.stack(xs).astype(np.float64), np.array(ys), np.array(gs)
+    # Every tag brings pauses with it, so sound-machine examples pile up far
+    # faster than anything else and the model starts calling real sounds "sound
+    # machine". Keep no more of them than of the best-represented real sound.
+    counts = np.bincount([k for _, k, _ in picked], minlength=len(CLASSES))
+    most = int(np.delete(counts, bg).max()) if len(counts) > 1 else 0
+    bg_at = [i for i, (_, k, _) in enumerate(picked) if k == bg]
+    keep = set(thin(bg_at, max(MIN_BACKGROUND, most)))
+    picked = [row for i, row in enumerate(picked) if row[1] != bg or i in keep]
+    X = np.stack([embedder.run(w)[0] for w, _, _ in picked]).astype(np.float64)
+    return X, np.array([k for _, k, _ in picked]), np.array([n for _, _, n in picked])
 
 
 def train_room(room_id: int, embedder: Embedder) -> Optional[dict]:
@@ -164,7 +194,10 @@ def train_room(room_id: int, embedder: Embedder) -> Optional[dict]:
         labels = s.query(Label).filter(Label.room_id == room_id).all()
         if len(labels) < MIN_LABELS:
             return None
-        X, y, groups = build_dataset(labels, embedder, baseline=room.baseline)
+        stored = get_setting(s, f"machine:{room_id}") or {}
+        profiles = [np.array(stored[k]["top"]) for k in ("on", "off") if stored.get(k)]
+        X, y, groups = build_dataset(labels, embedder, baseline=room.baseline,
+                                     profiles=profiles if len(profiles) == 2 else None)
         if len(np.unique(y)) < 2:
             return None
         alert_idx = [CLASSES.index(c) for c in room.alert_classes if c in CLASSES]

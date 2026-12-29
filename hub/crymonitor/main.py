@@ -155,6 +155,8 @@ async def serve() -> None:
     pipeline.refresh()
     pipeline.start()
     app = create_app(pipeline)
+    import threading
+    threading.Thread(target=app.state.retrain_after_update, name="retrain", daemon=True).start()
     loop = asyncio.get_running_loop()
     await loop.create_datagram_endpoint(lambda: UdpProtocol(pipeline),
                                         local_addr=("0.0.0.0", settings.udp_port))

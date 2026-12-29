@@ -266,6 +266,10 @@ struct MonitorRow: View {
                 Text(node.id).font(.body.monospaced())
                 Text("\(node.online ? "Online" : "Offline") · signal \(node.rssi) dBm · v\(node.fwVersion.isEmpty ? "?" : node.fwVersion)")
                     .font(.caption).foregroundStyle(.secondary)
+                if let mics = node.micText {
+                    Label(mics, systemImage: node.micDown ? "exclamationmark.triangle.fill" : "mic.fill")
+                        .font(.caption).foregroundStyle(node.micDown ? AnyShapeStyle(Theme.yellow) : AnyShapeStyle(.secondary))
+                }
             }
             Spacer()
             if state.user?.isOwner == true {

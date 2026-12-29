@@ -2,6 +2,31 @@ import AVFoundation
 import Foundation
 import Observation
 
+/// Takes out what is below 90 Hz: the microphone's constant offset, which turns
+/// every gap in the sound into a click, and rumble nobody needs to hear.
+/// (A second-order Butterworth high-pass at 16 kHz.)
+struct RumbleFilter {
+    private let b0: Float, b1: Float, a1: Float, a2: Float
+    private var x1: Float = 0, x2: Float = 0, y1: Float = 0, y2: Float = 0
+
+    init(cutoff: Double = 90, sampleRate: Double = 16000) {
+        let w = 2 * Double.pi * cutoff / sampleRate
+        let alpha = sin(w) / 2.0.squareRoot()
+        let a0 = 1 + alpha
+        b0 = Float((1 + cos(w)) / 2 / a0)
+        b1 = Float(-(1 + cos(w)) / a0)
+        a1 = Float(-2 * cos(w) / a0)
+        a2 = Float((1 - alpha) / a0)
+    }
+
+    mutating func next(_ x: Float) -> Float {
+        let y = b0 * x + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+        x2 = x1; x1 = x
+        y2 = y1; y1 = y
+        return y
+    }
+}
+
 /// Plays clips from the hub and streams live room audio.
 @Observable
 final class AudioService: NSObject, AVAudioPlayerDelegate {
@@ -22,7 +47,8 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
     // Live audio arrives in 30 ms packets over WiFi, and some arrive late. Playing
     // each one the instant it lands leaves a gap whenever one is late, so hold a
     // short reserve first, and rebuild it if playback ever catches up with arrival.
-    private let reservePackets = 10              // about a third of a second
+    private let reservePackets = 15              // a little under half a second
+    private var rumble = RumbleFilter()
     private let bufferLock = NSLock()
     private var waiting: [AVAudioPCMBuffer] = []
     private var buffering = true
@@ -63,6 +89,7 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
     func startLive(room: Int) async {
         stopLive()
         liveError = nil
+        rumble = RumbleFilter()
         do {
             let url = try await HubClient.shared.liveURL(room: room)
             activateSession()
@@ -114,7 +141,7 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
             let samples = raw.bindMemory(to: Int16.self)
             var sum: Float = 0
             for i in 0..<count {
-                let v = Float(Int16(littleEndian: samples[i])) / 32768.0
+                let v = rumble.next(Float(Int16(littleEndian: samples[i])) / 32768.0)
                 channel[i] = v
                 sum += v * v
             }
@@ -143,6 +170,10 @@ final class AudioService: NSObject, AVAudioPlayerDelegate {
             }
         } else {
             toPlay = [buffer]
+        }
+        if toPlay.count > 1, let first = toPlay.first?.floatChannelData?[0], let n = toPlay.first?.frameLength {
+            // Starting or restarting: fade in over one packet so the join does not click.
+            for i in 0..<Int(n) { first[i] *= Float(i) / Float(n) }
         }
         scheduled += toPlay.count
         bufferLock.unlock()
