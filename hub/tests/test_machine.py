@@ -226,3 +226,45 @@ def test_a_deaf_general_model_does_not_hold_back_a_proven_room_model():
     assert abs(with_safety_net(head, room, general)[c] - 0.8) < 1e-9
     room[c], room[t], general[c], general[t] = 0.1, 0.9, 0.9, 0.1
     assert with_safety_net(head, room, general)[c] < 0.4             # it can still quiet a false alarm
+
+
+def _sounds(rng, n, d=16):
+    """Half cries (all alike in one direction), half talking."""
+    cry_i, talk = CLASSES.index("cry"), CLASSES.index("talking")
+    y = np.array(([cry_i] * (n // 2) + [talk] * (n // 2)))
+    X = rng.normal(size=(n, d))
+    X[y == cry_i, 0] += 6
+    return X, y
+
+
+def test_one_room_learns_from_the_other():
+    """A room with hardly any cries is judged by what a cry is in the other,
+    and the numbers reported are this room's own."""
+    from crymonitor.detect.train import _fit_head, prove
+    rng = np.random.default_rng(3)
+    X, y = _sounds(rng, 160)
+    nights = np.tile([1, 2], 80)
+    mine = np.zeros(160, dtype=bool); mine[:4] = True; mine[80:120] = True   # 4 cries, 40 talking
+    general = np.full((160, len(CLASSES)), 1.0 / len(CLASSES)) * 0.1
+    proven, seen = prove(X, y, nights, general, np.arange(160), mine)
+    assert proven[CLASSES.index("cry")]
+    assert seen["by_kind"]["cry"] == {"heard": 4, "of": 4} and seen["together"]["false"] == 0
+    # The other room's cries do not count if this room's own are missed.
+    odd = X.copy(); here = np.zeros(160, dtype=bool); here[:20] = True; odd[:20, 0] -= 6
+    proven, _ = prove(odd, y, nights, general, np.arange(160), here)
+    assert not proven[CLASSES.index("cry")]
+    head = _fit_head(X, y, nights, np.arange(160))
+    assert abs(head.probs(X).sum(axis=1) - 1).max() < 1e-9
+
+
+def test_saved_model_keeps_its_yes_or_no_question(tmp_path):
+    from crymonitor.detect.classifier import Head
+    from crymonitor.detect.train import _fit_head
+    X, y = _sounds(np.random.default_rng(4), 80)
+    head = _fit_head(X, y)
+    head.save(tmp_path / "m.npz")
+    again = Head.load(tmp_path / "m.npz")
+    assert head.gate is not None and np.allclose(head.probs(X), again.probs(X))
+    only_talk = _fit_head(X[40:], np.where(np.arange(40) < 20, CLASSES.index("talking"), CLASSES.index("cough")))
+    only_talk.save(tmp_path / "n.npz")
+    assert Head.load(tmp_path / "n.npz").gate is None       # nothing to alert for has been tagged yet

@@ -125,7 +125,8 @@ class Head:
 
     def __init__(self, W: np.ndarray, b: np.ndarray, mu: np.ndarray, sd: np.ndarray,
                  classes: tuple[str, ...] = CLASSES, counts: Optional[np.ndarray] = None,
-                 nights: Optional[np.ndarray] = None, proven: Optional[np.ndarray] = None) -> None:
+                 nights: Optional[np.ndarray] = None, proven: Optional[np.ndarray] = None,
+                 gate: Optional[np.ndarray] = None) -> None:
         self.W, self.b, self.mu, self.sd, self.classes = W, b, mu, sd, tuple(classes)
         n = len(self.classes)
         # Training windows and distinct nights behind each class.
@@ -134,12 +135,25 @@ class Head:
         # Passed the unseen-nights test (see train.prove). Models saved before
         # that test existed have not, so they lose any say they had.
         self.proven = np.zeros(n, dtype=bool) if proven is None else np.asarray(proven, dtype=bool)
+        # "Does this need a parent?" asked on its own: weights, then the offset.
+        self.gate = None if gate is None or not np.size(gate) else np.asarray(gate, dtype=np.float64)
 
     def probs(self, emb: np.ndarray) -> np.ndarray:
-        z = ((emb - self.mu) / self.sd) @ self.W + self.b
+        x = (emb - self.mu) / self.sd
+        z = x @ self.W + self.b
         z = z - z.max(axis=-1, keepdims=True)
         e = np.exp(z)
-        return e / e.sum(axis=-1, keepdims=True)
+        p = e / e.sum(axis=-1, keepdims=True)
+        if self.gate is None:
+            return p
+        # The yes/no question decides how much goes to the sounds that alert;
+        # the kinds only decide how that is shared out.
+        yes = 1.0 / (1.0 + np.exp(-np.clip(x @ self.gate[:-1] + self.gate[-1], -40, 40)))
+        g = np.array([c in GUARDED for c in self.classes])
+        p = p + 1e-9
+        p[..., g] *= (yes / p[..., g].sum(axis=-1))[..., None]
+        p[..., ~g] *= ((1.0 - yes) / p[..., ~g].sum(axis=-1))[..., None]
+        return p
 
     def earned(self, cls: str) -> bool:
         i = self.classes.index(cls)
@@ -148,14 +162,15 @@ class Head:
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(path, W=self.W, b=self.b, mu=self.mu, sd=self.sd, classes=np.array(self.classes),
-                 counts=self.counts, nights=self.nights, proven=self.proven)
+                 counts=self.counts, nights=self.nights, proven=self.proven,
+                 gate=np.zeros(0) if self.gate is None else self.gate)
 
     @classmethod
     def load(cls, path: Path) -> "Head":
         d = np.load(path, allow_pickle=False)
         return cls(d["W"], d["b"], d["mu"], d["sd"], tuple(str(c) for c in d["classes"]),
                    d["counts"] if "counts" in d else None, d["nights"] if "nights" in d else None,
-                   d["proven"] if "proven" in d else None)
+                   d["proven"] if "proven" in d else None, d["gate"] if "gate" in d else None)
 
 
 def with_safety_net(head: Head, head_p: np.ndarray, general_p: np.ndarray) -> np.ndarray:
