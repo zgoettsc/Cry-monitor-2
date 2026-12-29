@@ -185,6 +185,14 @@ struct HubView: View {
                 }
             }
 
+            if isOwner && system != nil {
+                Section {
+                    NavigationLink("Improve detection") { ImproveView() }
+                } footer: {
+                    Text("Share your tagged clips to work on the detector, or test an outside AI on them.")
+                }
+            }
+
             Section {
                 LabeledContent("Signed in as", value: state.googleEmail ?? "")
                 Button("Disconnect from this hub", role: .destructive) { confirmUnpair = true }

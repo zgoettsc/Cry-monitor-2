@@ -21,9 +21,9 @@ from .db import Event, Label, Node, Room, TracePoint
 STARTED = time.time()
 
 
-# Sign-in tokens and keys (they all begin "eyJ") must never leave the hub in a
+# Sign-in tokens and keys (they begin "eyJ" or "sk-") must never leave the hub in a
 # report that gets copied and pasted.
-_SECRET = re.compile(r"eyJ[A-Za-z0-9_\-+/=.]{16,}")
+_SECRET = re.compile(r"(eyJ|sk-)[A-Za-z0-9_\-+/=.]{16,}")
 
 
 def scrub(text: str) -> str:
@@ -150,6 +150,23 @@ def build(db: Session, pipeline) -> str:
             add(f"    {_clock(e.start_ts)}  {e.cls} {e.confidence:.2f}  +{e.peak_novelty:.0f} dB  "
                 f"{e.end_ts - e.start_ts:.0f}s  {'alerted' if e.alerted else 'would' if e.would_alert else '-'}"
                 f"{'  hidden:' + e.suppressed if e.suppressed else ''}")
+
+    try:
+        from .detect.second_ear import SecondEar
+        r = SecondEar().status()
+        if r["result"]:
+            add("")
+            add(f"SECOND OPINION ({r['model']}, asked without seeing the tags)")
+            for rid, m in r["rooms"].items():
+                got = m["alert_caught"] + m["alert_missed"]
+                add(f"  room {rid}: same kind {m['same']} of {m['clips']}; cry/scream/calling caught "
+                    f"{m['alert_caught']} of {got}, false {m['alert_false']}")
+                for kind, k in m["kinds"].items():
+                    add(f"    tagged {kind}: {k['same']} of {k['clips']} the same; it said {k['said']}")
+        if r["message"]:
+            add(f"  second opinion stopped: {r['message']}")
+    except Exception as e:  # noqa: BLE001
+        add(f"  second opinion: {type(e).__name__}")
 
     add("")
     add("HUB LOG (latest)")
