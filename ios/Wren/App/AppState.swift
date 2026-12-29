@@ -33,18 +33,34 @@ final class AppState {
     // MARK: start-up
 
     func start() async {
-        // Google sign-in reads its client ID (GIDClientID) from Info.plist.
-        if let restored = try? await GIDSignIn.sharedInstance.restorePreviousSignIn() {
-            googleEmail = restored.profile?.email
+        // Already paired and with something to show: open straight away. The hub
+        // knows this phone by its own key, so Google only needs to catch up in
+        // the background. (Waiting for Google first left a spinner on a slow
+        // connection.)
+        loadSnapshot()
+        if client.isPaired && user != nil {
+            googleEmail = user?.email
+            phase = .ready
+            async let google: Void = restoreGoogle()
+            await refresh()
+            await google
+            return
         }
+        await restoreGoogle()
         if googleEmail == nil {
             phase = .signedOut
         } else if client.isPaired {
-            loadSnapshot()
             phase = .ready
             await refresh()
         } else {
             phase = .needHub
+        }
+    }
+
+    /// Pick up last time's Google sign-in. Reads its client ID (GIDClientID) from Info.plist.
+    private func restoreGoogle() async {
+        if let restored = try? await GIDSignIn.sharedInstance.restorePreviousSignIn() {
+            googleEmail = restored.profile?.email
         }
     }
 
@@ -73,6 +89,7 @@ final class AppState {
 
     /// A fresh Google ID token to prove who we are to the hub.
     private func googleIDToken() async throws -> String {
+        if GIDSignIn.sharedInstance.currentUser == nil { await restoreGoogle() }
         guard let current = GIDSignIn.sharedInstance.currentUser else {
             throw HubError(status: 401, message: "Sign in with Google first.")
         }

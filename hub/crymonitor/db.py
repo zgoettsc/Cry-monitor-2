@@ -145,6 +145,8 @@ class Event(Base):
     # Someone pressed "Not a cry" on the alert: a false alarm to sort out at review.
     flagged: Mapped[bool] = mapped_column(Boolean, default=False)
     audio_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    # Was the sound machine running? None = not known.
+    machine_on: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
 
 
 class Label(Base):
@@ -198,6 +200,11 @@ def init_db(url: Optional[str] = None) -> None:
         cur.close()
 
     Base.metadata.create_all(_engine)
+    # Columns added since a hub's database was first made (create_all only adds tables).
+    with _engine.begin() as conn:
+        have = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(events)")}
+        if "machine_on" not in have:
+            conn.exec_driver_sql("ALTER TABLE events ADD COLUMN machine_on BOOLEAN")
     _Session = sessionmaker(bind=_engine, expire_on_commit=False)
 
 

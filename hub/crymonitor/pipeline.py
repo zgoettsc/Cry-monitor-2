@@ -17,15 +17,16 @@ from typing import Callable, Optional
 import numpy as np
 
 from .audio.features import Baseline, FeatureExtractor
+from .audio.machine import Background, MachineTracker, describe, two_backgrounds, was_on
 from .audio.ring_buffer import RingBuffer
 from .audio.store import RollingAudioStore
 from .config import CLASSES, settings
 from .db import (Event, Node, PushDevice, Room, TracePoint, User, UserRoomPrefs, get_setting, now_ts,
-                 session)
+                 session, set_setting)
 from .detect.alerts import (active_classes, alert_probability_threshold, local_time, merged_class_rules,
                             should_notify)
 from .detect.classifier import Embedder, RoomClassifier
-from .protocol import AudioPacket, Heartbeat, fnv1a_32
+from .protocol import RESTART_REASONS, AudioPacket, Heartbeat, fnv1a_32
 from .push.base import Alert, PushSender
 
 log = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ class OpenEvent:
 
 
 ADOPTABLE_CLASSES = ("other", "background")
+VOICES = ("cry", "scream", "calling", "whimper", "talking", "moan")    # never taken for the machine starting
 
 
 @dataclass
@@ -97,6 +99,7 @@ class RoomState:
     health_sent: set = field(default_factory=set)   # (user id, state, incident start) already notified
     # user_id -> (probability bar, time zone, per-type rules), reloaded with the room
     user_rules: dict = field(default_factory=dict)
+    machine: MachineTracker = field(default_factory=MachineTracker)    # sound machine on or off
     open_db: float = OPEN_NOVELTY_DB   # dB above the sound machine that starts a clip (per room)
 
 
@@ -118,6 +121,7 @@ class Pipeline:
         self._node_room: dict[str, Optional[int]] = {}
         self._node_seen: dict[str, tuple[float, str, int, str]] = {}  # ts, ip, rssi, fw
         self._node_uptime: dict[str, int] = {}   # seconds each monitor says it has been running
+        self.node_mics: dict[str, tuple[int, int]] = {}   # microphones (delivering, fitted)
         self._q: "queue.Queue" = queue.Queue(maxsize=400)
         self._embed_lock = threading.Lock()
         self._live: dict[int, set] = {}
@@ -127,6 +131,7 @@ class Pipeline:
         self._started = clock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self.looked_back = False                  # has the startup look at past audio finished?
 
     # ---------- configuration from the database ----------
 
@@ -144,6 +149,7 @@ class Pipeline:
                                         settings.sample_rate * settings.chunk_ms // 1000),
                         fx=FeatureExtractor(settings.sample_rate, base),
                         clf=RoomClassifier(room.id, self.embedder, self.class_names),
+                        machine=MachineTracker.from_json(get_setting(s, f"machine:{room.id}")),
                     )
                     self.rooms[room.id] = st
                 st.alert_classes = tuple(room.alert_classes or ())
@@ -187,19 +193,28 @@ class Pipeline:
     def on_heartbeat(self, hb: Heartbeat, ip: str) -> None:
         self._hash_to_node[hb.node_hash] = hb.node_id
         now = self.clock()
+        why = RESTART_REASONS.get(hb.restart_reason or 0)
+        why = f"; it last started because {why}" if why else ""
+        if hb.mics_ok is not None and hb.mics_fitted is not None:
+            before = self.node_mics.get(hb.node_id)
+            self.node_mics[hb.node_id] = (hb.mics_ok, hb.mics_fitted)
+            if before != (hb.mics_ok, hb.mics_fitted) and hb.uptime_s > 20:
+                level = log.warning if hb.mics_ok < hb.mics_fitted else log.info
+                level("Monitor %s: %d of %d microphone(s) working", hb.node_id, hb.mics_ok, hb.mics_fitted)
         prev = self._node_seen.get(hb.node_id)
         prev_up = self._node_uptime.get(hb.node_id)
         # Write down every return and every restart: a room that goes unheard
         # must leave a record of when, for how long, and whether the monitor
         # itself restarted (its running time starts again from zero).
         if prev is None:
-            log.info("Monitor %s checked in (running %ds, wifi %d dBm, software %s)",
-                     hb.node_id, hb.uptime_s, hb.rssi, hb.fw_version)
+            log.info("Monitor %s checked in (running %ds, wifi %d dBm, software %s%s)",
+                     hb.node_id, hb.uptime_s, hb.rssi, hb.fw_version, why)
         elif now - prev[0] > 30:
-            log.warning("Monitor %s is back after %ds unheard (running %ds, wifi %d dBm, software %s)",
-                        hb.node_id, int(now - prev[0]), hb.uptime_s, hb.rssi, hb.fw_version)
+            log.warning("Monitor %s is back after %ds unheard (running %ds, wifi %d dBm, software %s%s)",
+                        hb.node_id, int(now - prev[0]), hb.uptime_s, hb.rssi, hb.fw_version, why)
         elif prev_up is not None and hb.uptime_s + 5 < prev_up:
-            log.warning("Monitor %s restarted (wifi %d dBm, software %s)", hb.node_id, hb.rssi, hb.fw_version)
+            log.warning("Monitor %s restarted (wifi %d dBm, software %s%s)", hb.node_id, hb.rssi,
+                        hb.fw_version, why)
         self._node_uptime[hb.node_id] = hb.uptime_s
         self._node_seen[hb.node_id] = (now, ip, hb.rssi, hb.fw_version)
 
@@ -264,6 +279,100 @@ class Pipeline:
             log.exception("could not clear unfinished sounds")
         self._thread = threading.Thread(target=self._run, name="analysis", daemon=True)
         self._thread.start()
+        threading.Thread(target=self._learn_from_the_past, name="look-back", daemon=True).start()
+
+    # ---------- sound machine on or off ----------
+
+    def _learn_from_the_past(self) -> None:
+        """At startup, for rooms whose two backgrounds are not known yet: find
+        them in the stored audio of the last two days, then mark which past
+        sounds happened with the machine running."""
+        for room_id in list(self.rooms):
+            try:
+                st = self.rooms.get(room_id)
+                if st is None:
+                    continue
+                if not st.machine.knows_both():
+                    found = self.find_backgrounds(room_id)
+                    if found and not st.machine.knows_both():
+                        st.machine.on, st.machine.off = found
+                        self._save_machine(st)
+                        log.info("Room %s: sound machine found in past audio: on about %.0f dBFS, off about %.0f dBFS",
+                                 room_id, found[0].dbfs, found[1].dbfs)
+                if st.machine.knows_both():
+                    n = self.mark_past_events(room_id)
+                    if n:
+                        log.info("Room %s: worked out machine on/off for %d past sounds", room_id, n)
+            except Exception:  # noqa: BLE001
+                log.exception("could not look back over room %s", room_id)
+        self.looked_back = True
+
+    def find_backgrounds(self, room_id: int, hours: float = 48, every_min: float = 15
+                         ) -> Optional[tuple[Background, Background]]:
+        mel = self.rooms[room_id].fx.mel
+        win, hop = settings.window_samples, settings.hop_samples
+        now, seen = self.clock(), []
+        t = now - hours * 3600
+        while t < now - 60 and not self._stop.is_set():
+            pcm = self.store.read(room_id, t, t + 20)
+            t += every_min * 60
+            if np.count_nonzero(pcm) < pcm.size * 0.8:
+                continue
+            x = pcm.astype(np.float32) / 32768.0
+            rows = np.stack([mel.frames_db(x[i:i + win]).mean(axis=0) for i in range(0, x.size - win + 1, hop)])
+            if float(np.median(np.mean(np.abs(np.diff(rows, axis=0)), axis=1))) >= 3.0:
+                continue                                    # someone was talking or playing
+            seen.append(describe(rows, float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9))))
+        return two_backgrounds(seen)
+
+    def machine_was_on(self, s, room_id: int, start: float, end: float) -> Optional[bool]:
+        st = self.rooms.get(room_id)
+        if st is None or not st.machine.knows_both():
+            return None
+        rows = s.query(TracePoint.dbfs).filter(TracePoint.room_id == room_id, TracePoint.ts >= int(start) - 60,
+                                               TracePoint.ts <= int(end) + 60).all()
+        return was_on([float(r[0]) for r in rows], st.machine.on.dbfs, st.machine.off.dbfs)
+
+    def mark_past_events(self, room_id: int) -> int:
+        done = 0
+        while not self._stop.is_set():
+            with session() as s:
+                last = get_setting(s, f"machine_marked:{room_id}", 0) or 0
+                rows = s.query(Event).filter(Event.room_id == room_id, Event.id > last,
+                                             Event.machine_on.is_(None), Event.end_ts > Event.start_ts
+                                             ).order_by(Event.id).limit(100).all()
+                if not rows:
+                    return done
+                for ev in rows:
+                    ev.machine_on = self.machine_was_on(s, room_id, ev.start_ts, ev.end_ts)
+                    done += ev.machine_on is not None
+                set_setting(s, f"machine_marked:{room_id}", rows[-1].id)
+                s.commit()
+        return done
+
+    def _save_machine(self, st: RoomState) -> None:
+        st.machine.dirty = False
+        with session() as s:
+            set_setting(s, f"machine:{st.room_id}", st.machine.to_json())
+            s.commit()
+
+    def _machine_switched(self, st: RoomState, state: str, end_ts: float) -> None:
+        """Use the remembered background at once instead of drifting to it."""
+        bg = st.machine.background()
+        if bg is None:
+            return
+        log.info("Room %s: sound machine %s", st.room_id, state)
+        st.fx.baseline.calibrate(np.stack([bg.top]))
+        ev = st.event
+        if state == "on" and ev is not None and ev.cls not in VOICES and not ev.would_alert \
+                and end_ts - ev.start_ts <= 12:
+            # The "sound" was the machine starting. It is not one.
+            with session() as s:
+                row = s.get(Event, ev.id)
+                if row is not None:
+                    s.delete(row)
+                    s.commit()
+            st.event, st.active_run = None, 0
 
     def stop(self) -> None:
         self._stop.set()
@@ -322,6 +431,8 @@ class Pipeline:
         st.calibrating_until, st.calib_frames = 0.0, []
         st.fx.baseline.calibrate(frames)
         self._save_baseline(st, self.clock())
+        st.machine.tagged_on(describe(frames, float(20 * np.log10(np.sqrt(np.mean(samples ** 2)) + 1e-9))))
+        self._save_machine(st)
         return True
 
     def embed(self, waveform: np.ndarray):
@@ -354,6 +465,11 @@ class Pipeline:
         # voice: a baby can cry for minutes and must never become "the sound machine".
         adoptable = st.event is None or st.event.cls in ADOPTABLE_CLASSES
         f = st.fx.process(samples, frozen=st.event is not None, allow_adopt=adoptable)
+        if st.fx.mel.heard_frames_db(samples).shape[0] * 2 >= settings.window_samples // 512:
+            state = st.machine.update(f.bands_db, f.dbfs, voice_like=st.event is not None and st.event.cls in VOICES)
+            if state is not None:
+                self._machine_switched(st, state, end_ts)
+                f.novelty = st.fx.novelty_of(f.bands_db)
         active = f.novelty >= st.open_db
         st.novelty = f.novelty
         st.active_run = st.active_run + 1 if active else 0
@@ -366,7 +482,7 @@ class Pipeline:
         if st.event is None and st.active_run >= OPEN_WINDOWS:
             start = end_ts - settings.window_seconds - (OPEN_WINDOWS - 1) * hop
             with session() as s:
-                row = Event(room_id=room_id, start_ts=start, end_ts=end_ts)
+                row = Event(room_id=room_id, start_ts=start, end_ts=end_ts, machine_on=st.machine.is_on)
                 s.add(row)
                 s.commit()
                 st.event = OpenEvent(id=row.id, start_ts=start, last_active_ts=end_ts,
@@ -393,6 +509,9 @@ class Pipeline:
         self._trace(st, end_ts, f.dbfs, f.novelty, probs if active else None)
         if st.event is None and end_ts - st.baseline_saved > 300:
             self._save_baseline(st, end_ts)
+            st.machine.settle()
+            if st.machine.dirty:
+                self._save_machine(st)
 
     def _save_baseline(self, st: RoomState, ts: float) -> None:
         st.baseline_saved = ts
@@ -513,13 +632,13 @@ class Pipeline:
         """What is happening in a room right now (read by the API thread)."""
         st = self.rooms.get(room_id)
         if st is None:
-            return {"novelty": 0.0, "active": None}
+            return {"novelty": 0.0, "active": None, "machine_on": None}
         ev = st.event
         active = None
         if ev is not None and ev.n > 0:
             active = {"event_id": ev.id, "cls": ev.cls, "start_ts": ev.start_ts,
                       "alerted": ev.alerted, "would_alert": ev.would_alert}
-        return {"novelty": round(float(st.novelty), 1), "active": active}
+        return {"novelty": round(float(st.novelty), 1), "active": active, "machine_on": st.machine.is_on}
 
     def mute_event(self, event_id: int, user_id: int) -> None:
         """Stop repeat alerts to one person for an event still in progress."""

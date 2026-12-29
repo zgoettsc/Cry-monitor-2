@@ -19,7 +19,9 @@
 #include <HTTPUpdate.h>
 #include <WiFi.h>
 #include <WiFiProv.h>
+#include <driver/gpio.h>
 #include <driver/i2s.h>
+#include <esp_system.h>
 #include <esp_wifi.h>
 #include <wifi_provisioning/manager.h>
 
@@ -67,6 +69,16 @@ struct __attribute__((packed)) HeartbeatPacket {
   int32_t rssi;
   uint32_t uptime_s;
   char fw[16];
+  uint8_t mics_ok;          // microphones delivering sound now
+  uint8_t mics_fitted;      // microphones this monitor has ever heard from
+  uint8_t restart_reason;   // why it last started (RestartReason)
+  uint8_t spare;
+};
+
+// Must match RESTART_REASONS in hub/crymonitor/protocol.py.
+enum RestartReason : uint8_t {
+  WHY_UNKNOWN = 0, WHY_POWER = 1, WHY_UPDATE = 2, WHY_UNHEARD = 3, WHY_NO_WIFI = 4,
+  WHY_MIC_STALLED = 5, WHY_CRASH = 6, WHY_HUNG = 7, WHY_LOW_POWER = 8, WHY_SETUP = 9
 };
 
 static char g_node_id[32];
@@ -96,11 +108,31 @@ static int g_find_fails = 0;
 // when the hub really is switched off.
 RTC_NOINIT_ATTR static uint32_t rtc_magic;
 RTC_NOINIT_ATTR static uint32_t rtc_unheard_restarts;
+RTC_NOINIT_ATTR static uint32_t rtc_why;         // set just before this program restarts itself
+static uint8_t g_restart_reason = WHY_UNKNOWN;
 
-static void restart_unheard() {
-  rtc_unheard_restarts++;
+static void restart_because(RestartReason why) {
+  rtc_why = why;
   delay(100);
   ESP.restart();
+}
+
+static void restart_unheard(RestartReason why) {
+  rtc_unheard_restarts++;
+  restart_because(why);
+}
+
+static uint8_t find_restart_reason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return WHY_POWER;
+    case ESP_RST_SW: return rtc_why <= WHY_SETUP ? (uint8_t)rtc_why : (uint8_t)WHY_UNKNOWN;
+    case ESP_RST_PANIC: return WHY_CRASH;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return WHY_HUNG;
+    case ESP_RST_BROWNOUT: return WHY_LOW_POWER;
+    default: return WHY_UNKNOWN;
+  }
 }
 
 static uint32_t fnv1a(const char* s) {
@@ -109,14 +141,80 @@ static uint32_t fnv1a(const char* s) {
   return h;
 }
 
-// ---------- microphone ----------
+// ---------- microphones ----------
+//
+// One or two INMP441s share the same three wires. Each talks in its own half
+// of every frame, chosen by its L/R pad (GND or 3V3), and leaves the wire alone
+// in the other half. Both halves are always read, so the same program serves
+// monitors with one microphone and with two:
+//   - a half with no live microphone reads as (nearly) nothing and is ignored;
+//   - with two live microphones their average is sent;
+//   - if one of two stops, the other carries on alone and the hub is told.
+
+struct Mic {
+  bool ok = false;           // delivering sound now
+  bool fitted = false;       // has delivered sound steadily at some time (remembered)
+  uint32_t ok_blocks = 0, bad_blocks = 0;
+  int64_t sum = 0, sum_sq = 0;
+};
+static Mic g_mic[2];
+static uint32_t g_mic_n = 0;                             // samples in the block being judged
+static const uint32_t MIC_BLOCK = SAMPLE_RATE / 2;       // judge each half second
+static const uint32_t MIC_FITTED_BLOCKS = 20;            // 10 s of steady sound = really fitted
+static const uint32_t MIC_BAD_BLOCKS = 4;                // 2 s of nothing = stopped
+
+// A live INMP441 always hisses, even in silence, by some hundreds of its
+// smallest steps. An empty half reads a constant.
+static const double MIC_LIVE_RMS = 40.0;                 // in 24-bit steps
+
+static void remember_fitted_mics() {
+  Preferences prefs;
+  if (prefs.begin("wren", false)) {
+    prefs.putUChar("mics", (g_mic[0].fitted ? 1 : 0) | (g_mic[1].fitted ? 2 : 0));
+    prefs.end();
+  }
+}
+
+static void judge_mics() {
+  double var[2];
+  for (int i = 0; i < 2; ++i) {
+    double mean = (double)g_mic[i].sum / g_mic_n;
+    var[i] = (double)g_mic[i].sum_sq / g_mic_n - mean * mean;
+  }
+  for (int i = 0; i < 2; ++i) {
+    Mic& m = g_mic[i];
+    // Over 30 dB fainter than the other half is a ghost of it, not a microphone.
+    bool live = var[i] > MIC_LIVE_RMS * MIC_LIVE_RMS && var[i] > var[1 - i] * 0.001;
+    if (live) {
+      m.bad_blocks = 0;
+      m.ok = true;
+      if (++m.ok_blocks == MIC_FITTED_BLOCKS && !m.fitted) {
+        m.fitted = true;
+        remember_fitted_mics();
+        Serial.println("Microphone found.");
+      }
+    } else {
+      m.ok_blocks = 0;
+      if (++m.bad_blocks >= MIC_BAD_BLOCKS) m.ok = false;
+    }
+    m.sum = m.sum_sq = 0;
+  }
+  g_mic_n = 0;
+}
+
+static uint8_t mics_ok() { return (g_mic[0].ok ? 1 : 0) + (g_mic[1].ok ? 1 : 0); }
+static uint8_t mics_fitted() {
+  // Never report fewer fitted than are working.
+  uint8_t n = (g_mic[0].fitted ? 1 : 0) + (g_mic[1].fitted ? 1 : 0);
+  return n > mics_ok() ? n : mics_ok();
+}
 
 static void i2s_init() {
   i2s_config_t cfg = {};
   cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
   cfg.sample_rate = SAMPLE_RATE;
   cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
-  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;       // both halves of every frame
   cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
   cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
   cfg.dma_buf_count = 8;
@@ -129,24 +227,35 @@ static void i2s_init() {
   pins.data_in_num = I2S_SD_PIN;
   i2s_driver_install(I2S_NUM_0, &cfg, 0, nullptr);
   i2s_set_pin(I2S_NUM_0, &pins);
+  // With nobody talking the wire would float and could pick up a ghost of the
+  // other microphone. Hold it gently at zero.
+  gpio_pulldown_en((gpio_num_t)I2S_SD_PIN);
   i2s_zero_dma_buffer(I2S_NUM_0);
 }
 
 // Reads `want` samples as int16. The INMP441 gives 24 bits in a 32-bit word;
 // shifting right by 14 lands normal room levels in int16 without clipping.
 static size_t i2s_read_int16(int16_t* out, size_t want) {
-  static int32_t scratch[256];
+  static int32_t scratch[512];                 // pairs: one half of the frame, then the other
   size_t got = 0;
   while (got < want) {
     size_t bytes = 0;
     size_t n = min((size_t)256, want - got);
-    if (i2s_read(I2S_NUM_0, scratch, n * sizeof(int32_t), &bytes, pdMS_TO_TICKS(200)) != ESP_OK) return got;
-    size_t read = bytes / sizeof(int32_t);
+    if (i2s_read(I2S_NUM_0, scratch, n * 2 * sizeof(int32_t), &bytes, pdMS_TO_TICKS(200)) != ESP_OK) return got;
+    size_t read = bytes / (2 * sizeof(int32_t));
     if (read == 0) return got;
+    bool a = g_mic[0].ok, b = g_mic[1].ok;
+    if (!a && !b) a = b = true;                // not judged yet, or both silent: pass on whatever there is
     for (size_t i = 0; i < read; ++i) {
-      int32_t s = scratch[i] >> 14;
+      int32_t s0 = scratch[2 * i], s1 = scratch[2 * i + 1];
+      int32_t v0 = s0 >> 8, v1 = s1 >> 8;
+      g_mic[0].sum += v0; g_mic[0].sum_sq += (int64_t)v0 * v0;
+      g_mic[1].sum += v1; g_mic[1].sum_sq += (int64_t)v1 * v1;
+      int32_t s = a && b ? (s0 >> 15) + (s1 >> 15) : (a ? s0 : s1) >> 14;
       out[got + i] = (int16_t)constrain(s, -32768, 32767);
     }
+    g_mic_n += read;
+    if (g_mic_n >= MIC_BLOCK) judge_mics();
     got += read;
   }
   return got;
@@ -197,10 +306,10 @@ static void forget_wifi_and_restart() {
   wifi_prov_mgr_reset_provisioning();
   {
     Preferences prefs;                 // a new home means a new hub
-    if (prefs.begin("wren", false)) { prefs.remove("hub"); prefs.end(); }
+    if (prefs.begin("wren", false)) { prefs.remove("hub"); prefs.remove("mics"); prefs.end(); }
   }
   delay(300);
-  ESP.restart();
+  restart_because(WHY_SETUP);
 }
 
 // ---------- finding the hub ----------
@@ -222,6 +331,17 @@ static bool find_hub() {
 
 // ---------- over-the-air update ----------
 
+// "2.0.13" is newer than "2.0.9". Only ever go forward: a monitor set up from
+// the installer page can be newer than the copy the hub is holding, and must
+// not be taken back to the older one.
+static bool is_newer(const char* offered, const char* mine) {
+  int a[3] = {0, 0, 0}, b[3] = {0, 0, 0};
+  if (sscanf(offered, "%d.%d.%d", &a[0], &a[1], &a[2]) != 3) return false;
+  if (sscanf(mine, "%d.%d.%d", &b[0], &b[1], &b[2]) != 3) return true;      // a development build
+  for (int i = 0; i < 3; ++i) if (a[i] != b[i]) return a[i] > b[i];
+  return false;
+}
+
 static void check_for_update() {
   if (!g_hub_found) return;
   String base = String("http://") + g_hub_ip.toString() + ":" + String(g_hub_api_port);
@@ -239,13 +359,15 @@ static void check_for_update() {
   if (q1 < 0 || body.substring(body.indexOf(':', k) + 1, q1).indexOf("null") >= 0) return;
   int q2 = body.indexOf('"', q1 + 1);
   String latest = body.substring(q1 + 1, q2);
-  if (latest.length() == 0 || latest == FW_VERSION) return;
+  if (!is_newer(latest.c_str(), FW_VERSION)) return;
   Serial.printf("Updating firmware %s -> %s\n", FW_VERSION, latest.c_str());
   i2s_driver_uninstall(I2S_NUM_0);
   httpUpdate.rebootOnUpdate(true);
+  rtc_why = WHY_UPDATE;
   t_httpUpdate_return r = httpUpdate.update(client, base + "/firmware/node.bin");
   if (r != HTTP_UPDATE_OK) {
     Serial.printf("Update failed: %s\n", httpUpdate.getLastErrorString().c_str());
+    rtc_why = WHY_UNKNOWN;
     i2s_init();
   }
   g_last_ack_ms = millis();
@@ -262,6 +384,9 @@ static void send_heartbeat() {
   hb.rssi = WiFi.RSSI();
   hb.uptime_s = millis() / 1000;
   strncpy(hb.fw, FW_VERSION, sizeof(hb.fw) - 1);
+  hb.mics_ok = mics_ok();
+  hb.mics_fitted = mics_fitted();
+  hb.restart_reason = g_restart_reason;
   g_udp.writeTo((uint8_t*)&hb, sizeof(hb), g_hub_ip, g_hub_udp_port);
 }
 
@@ -317,7 +442,7 @@ static bool check_hub_is_hearing(uint32_t now) {
   Serial.printf("The hub has stopped answering (try %d)\n", g_ack_tries);
   if (g_ack_tries > ACK_TRIES_BEFORE_RESTART) {
     Serial.println("Still unheard; restarting.");
-    restart_unheard();
+    restart_unheard(WHY_UNHEARD);
   }
   // A WiFi link can go stale while still looking connected. Drop it and join
   // again, then look the hub up afresh.
@@ -349,10 +474,18 @@ void setup() {
   snprintf(ble_name, sizeof(ble_name), "WREN_%02X%02X%02X", mac[3], mac[4], mac[5]);
   Serial.printf("\nWren monitor %s, firmware %s\n", g_node_id, FW_VERSION);
 
+  if (rtc_magic != 0x57524E31) rtc_why = WHY_UNKNOWN;
+  g_restart_reason = find_restart_reason();
+  rtc_why = WHY_UNKNOWN;
   if (rtc_magic != 0x57524E31) { rtc_magic = 0x57524E31; rtc_unheard_restarts = 0; }
   {
     Preferences prefs;
-    if (prefs.begin("wren", true)) { g_saved_hub = prefs.getUInt("hub", 0); prefs.end(); }
+    if (prefs.begin("wren", true)) { g_saved_hub = prefs.getUInt("hub", 0);
+      uint8_t mics = prefs.getUChar("mics", 0);
+      g_mic[0].fitted = mics & 1;
+      g_mic[1].fitted = mics & 2;
+      prefs.end();
+    }
   }
   // A hub that has answered before is expected to answer again, unless this
   // monitor has already restarted twice running without hearing from it.
@@ -387,7 +520,7 @@ void loop() {
     // ...but a monitor that was working and has now been off WiFi for three
     // minutes starts afresh once, in case its radio is stuck.
     if (g_wifi_down_since == 0) g_wifi_down_since = now ? now : 1;
-    if (g_ever_acked && !g_prov_active && now - g_wifi_down_since > 180000UL) restart_unheard();
+    if (g_ever_acked && !g_prov_active && now - g_wifi_down_since > 180000UL) restart_unheard(WHY_NO_WIFI);
     g_hub_found = false;
     delay(200);
     g_last_read_ms = millis();
@@ -443,6 +576,6 @@ void loop() {
   }
   if (now - g_last_read_ms > I2S_WATCHDOG_MS) {
     Serial.println("Microphone stalled for 30 s; restarting.");
-    ESP.restart();
+    restart_because(WHY_MIC_STALLED);
   }
 }

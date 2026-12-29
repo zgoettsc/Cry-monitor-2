@@ -64,7 +64,7 @@ struct LevelsView: View {
         } header: {
             Text("How loud each kind has been")
         } footer: {
-            Text("All figures are dB above the sound machine. Quietest and typical are the steady level while the sound was going on; loudest is its peak. A sound under \(db(levels.triggerDb)) is not recorded as a clip, so these can only show it is safe to go up, never that the level is already too high.")
+            Text("All figures are dB above the sound machine. Quietest and typical are the steady level while the sound was going on; loudest is its peak. A sound under \(db(levels.triggerDb)) is not recorded as a clip, so these can only show it is safe to go up, never that the level is already too high. Sounds tagged while the sound machine was off are left out.")
         }
     }
 

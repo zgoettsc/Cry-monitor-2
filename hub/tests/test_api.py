@@ -297,3 +297,21 @@ def test_learned_levels_and_the_two_undoable_settings(api):
     c.put(f"/rooms/{rid}/levels", json={"trigger_db": 4}, headers=h)
     assert pipe.rooms[rid].open_db == 4.0
     assert c.put(f"/rooms/{rid}/levels", json={"trigger_db": 20}, headers=h).status_code == 422
+
+
+def test_only_sounds_from_when_the_machine_was_on_ask_for_review(api):
+    import time
+    c, pipe, clock, _ = api
+    h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
+    rid = c.post("/rooms", json={"name": "Bedroom"}, headers=h).json()["id"]
+    now = time.time()
+    with session() as s:
+        for i, (on, alerted) in enumerate([(True, False), (False, False), (None, False), (False, True)]):
+            s.add(Event(room_id=rid, start_ts=now - 100 * (i + 1), end_ts=now - 100 * (i + 1) + 5, cls="cry",
+                        confidence=0.9, would_alert=True, machine_on=on, alerted=alerted))
+        s.commit()
+    room = next(r for r in c.get("/rooms", headers=h).json() if r["id"] == rid)
+    assert room["unreviewed"] == 3 and "machine_on" in room
+    asked = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
+    assert sorted(str(e["machine_on"]) for e in asked) == ["False", "None", "True"]
+    assert len(c.get(f"/rooms/{rid}/events", headers=h).json()) == 4         # daytime ones are still listed

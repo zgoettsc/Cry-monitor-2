@@ -63,6 +63,16 @@ struct Room: Codable, Identifiable, Equatable {
     var recent: [Double]?           // last ~27 seconds of novelty, oldest first
     var health: String?             // ok | no_monitor | offline | silent (hubs before 2.0.7 send none)
     var healthSince: Double?
+    var machineOn: Bool?            // sound machine running (nil = the hub cannot tell yet)
+
+    /// What to say when nothing is going on in the room.
+    var quietText: String {
+        switch machineOn {
+        case true?: return "Only the sound machine"
+        case false?: return "Sound machine is off"
+        case nil: return "Nothing above the background"
+        }
+    }
 
     /// The monitor is connected but its microphone is delivering nothing.
     var micSilent: Bool { health == "silent" }
@@ -84,6 +94,16 @@ struct MonitorNode: Codable, Identifiable, Equatable {
     var rssi: Int
     var lastSeen: Double
     var online: Bool
+    var micsOk: Int?                // microphones delivering sound (nil = an older monitor)
+    var micsFitted: Int?            // microphones it has
+
+    /// Worth showing only when there are two, or when one has stopped.
+    var micText: String? {
+        guard let ok = micsOk, let fitted = micsFitted, fitted > 0 else { return nil }
+        if ok < fitted { return "\(ok) of \(fitted) mics working" }
+        return fitted > 1 ? "\(fitted) mics" : nil
+    }
+    var micDown: Bool { online && (micsOk ?? 0) < (micsFitted ?? 0) }
 }
 
 struct TracePoint: Codable, Identifiable {
@@ -115,12 +135,17 @@ struct SoundEvent: Codable, Identifiable, Equatable {
     var labelCls: String?
     /// Quieter than the room's "hide below" level and not a kind that matters. Absent on older hubs.
     var quiet: Bool?
+    /// Was the sound machine running? nil = not known.
+    var machineOn: Bool?
     /// The class to show: a person's tag wins over the hub's guess.
     var shownCls: String { labelCls ?? cls }
     /// Untagged, and either it alerted (or would have), someone flagged it, or
     /// the guess is a kind that can alert. These are listed ahead of everything else.
+    /// Sounds from when the sound machine was off (nobody asleep) wait below,
+    /// unless they alerted or were flagged.
     var needsEarFirst: Bool {
         reviewedCorrect == nil && labelCls == nil
+            && (machineOn != false || alerted || flagged == true)
             && (wouldAlert || alerted || flagged == true || ["cry", "scream", "calling"].contains(cls))
     }
     var start: Date { Date(timeIntervalSince1970: startTs) }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import shutil
 import re
@@ -31,6 +32,7 @@ from . import auth
 from .auth import current_user, owner
 
 MAX_AUDIO_SECONDS = 180
+log = logging.getLogger(__name__)
 
 
 # ---------- request bodies ----------
@@ -150,6 +152,11 @@ def _review_cleared(db: Session, room_id: int) -> float:
 def needs_review_filter(db: Session, room_id: int):
     return and_(Event.room_id == room_id, Event.reviewed_correct.is_(None), Event.end_ts > Event.start_ts,
                 Event.start_ts >= _review_cleared(db, room_id),
+                # The children sleep only with the sound machine on. Sounds from
+                # when it was known to be off stay in the list but do not ask,
+                # unless they alerted or someone flagged them.
+                or_(Event.machine_on.is_(None), Event.machine_on.is_(True), Event.alerted.is_(True),
+                    Event.flagged.is_(True)),
                 or_(Event.flagged.is_(True), Event.would_alert.is_(True), Event.alerted.is_(True),
                     Event.cls.in_(REVIEW_KINDS),
                     # ...and, unless it is quieter than the room's "hide below" level:
@@ -169,7 +176,7 @@ def _room_out(r: Room, db: Session, pipeline=None) -> dict:
                                   Event.id != active_id).order_by(Event.start_ts.desc()).first()
     recent = db.query(TracePoint.novelty).filter(TracePoint.room_id == r.id).order_by(
         TracePoint.ts.desc()).limit(27).all()
-    return {"novelty": live["novelty"], "active": live["active"],
+    return {"novelty": live["novelty"], "active": live["active"], "machine_on": live.get("machine_on"),
             "last_event": None if last is None else {"cls": last.cls, "start_ts": last.start_ts,
                                                      "end_ts": last.end_ts, "alerted": last.alerted},
             "recent": [round(float(x[0]), 1) for x in reversed(recent)],
@@ -206,8 +213,10 @@ def _events_out(db: Session, events: list) -> list[dict]:
     return out
 
 
-def _node_out(n: Node) -> dict:
-    return {"id": n.id, "room_id": n.room_id, "fw_version": n.fw_version, "ip": n.ip, "rssi": n.rssi,
+def _node_out(n: Node, pipeline=None) -> dict:
+    ok, fitted = (getattr(pipeline, "node_mics", None) or {}).get(n.id, (None, None))
+    return {"mics_ok": ok, "mics_fitted": fitted,
+            "id": n.id, "room_id": n.room_id, "fw_version": n.fw_version, "ip": n.ip, "rssi": n.rssi,
             "last_seen": n.last_seen, "online": now_ts() - n.last_seen < settings.node_offline_seconds}
 
 
@@ -215,7 +224,7 @@ def _event_out(e: Event, label_cls: Optional[str] = None) -> dict:
     return {"label_cls": label_cls, "id": e.id, "room_id": e.room_id, "start_ts": e.start_ts, "end_ts": e.end_ts, "cls": e.cls,
             "confidence": e.confidence, "probs": e.probs, "peak_dbfs": e.peak_dbfs,
             "peak_novelty": e.peak_novelty, "would_alert": e.would_alert, "alerted": e.alerted,
-            "suppressed": e.suppressed, "reviewed_correct": e.reviewed_correct, "flagged": e.flagged}
+            "suppressed": e.suppressed, "machine_on": e.machine_on, "reviewed_correct": e.reviewed_correct, "flagged": e.flagged}
 
 
 def _label_out(l: Label) -> dict:
@@ -297,6 +306,26 @@ def create_app(pipeline=None) -> FastAPI:
     def maybe_train(room_id: int) -> None:
         if trainer.untrained_label_count(room_id) >= settings.auto_train_new_labels:
             threading.Thread(target=run_training, args=(room_id,), daemon=True).start()
+
+    def retrain_after_update() -> None:
+        """When the way models are trained changes, refit each room that has one."""
+        for _ in range(60):                      # let the look-back find on and off first
+            if pipeline is None or getattr(pipeline, "looked_back", True):
+                break
+            time.sleep(5)
+        with session() as db:
+            rooms = [r.id for r in db.query(Room).all() if r.model_version > 0
+                     and get_setting(db, f"trained_rules:{r.id}", 0) != trainer.TRAINING_RULES]
+        for rid in rooms:
+            try:
+                run_training(rid)
+                with session() as db:
+                    set_setting(db, f"trained_rules:{rid}", trainer.TRAINING_RULES)
+                    db.commit()
+            except Exception:  # noqa: BLE001
+                log.exception("could not retrain room %s", rid)
+
+    app.state.retrain_after_update = retrain_after_update
 
     # ---------- hub + sign-in ----------
 
@@ -461,7 +490,7 @@ def create_app(pipeline=None) -> FastAPI:
 
     @app.get("/nodes")
     def nodes(_: User = Depends(current_user), db: Session = Depends(get_db)):
-        return [_node_out(n) for n in db.query(Node).order_by(Node.first_seen).all()]
+        return [_node_out(n, pipeline) for n in db.query(Node).order_by(Node.first_seen).all()]
 
     @app.patch("/nodes/{node_id}")
     def node_update(node_id: str, body: NodeIn, _: User = Depends(owner), db: Session = Depends(get_db)):
@@ -474,7 +503,7 @@ def create_app(pipeline=None) -> FastAPI:
         db.commit()
         if pipeline is not None:
             pipeline.refresh()
-        return _node_out(n)
+        return _node_out(n, pipeline)
 
     @app.delete("/nodes/{node_id}")
     def node_delete(node_id: str, _: User = Depends(owner), db: Session = Depends(get_db)):
@@ -591,7 +620,11 @@ def create_app(pipeline=None) -> FastAPI:
         """Per-kind loudness from this room's tags. Each tag's two numbers are
         worked out once from the per-second graph and kept, because the graph
         itself is only stored for a month."""
-        key = f"label_levels2:{room_id}"     # label id -> [peak, steady], or [] when it cannot be trusted
+        # label id -> [peak, steady], or [] when it is left out: measured against a
+        # wrong profile, or made with the sound machine off (a different background).
+        st = pipeline.rooms.get(room_id) if pipeline is not None else None
+        split = bool(st and st.machine.knows_both())
+        key = f"label_levels{3 if split else 2}:{room_id}"
         cache = dict(get_setting(db, key) or {})
         labs = db.query(Label).filter(Label.room_id == room_id).all()
         live = {str(l.id) for l in labs}
@@ -609,6 +642,8 @@ def create_app(pipeline=None) -> FastAPI:
                 if pair is None:
                     continue
                 got = list(pair) if levels.reference_ok([float(n) for _, n in rows]) else []
+                if split and pipeline.machine_was_on(db, room_id, lo, hi) is False:
+                    got = []
                 cache[str(lab.id)] = got
                 changed = True
             if not got:
