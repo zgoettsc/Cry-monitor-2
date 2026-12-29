@@ -201,6 +201,17 @@ struct SecondEarStatus: Codable {
     var model: String
     var message: String?
     var result: SecondEarMarks?
+    var disagreements: [Disagreement]?
+}
+
+/// A tag the outside AI heard differently, waiting for a second listen.
+struct Disagreement: Codable, Identifiable {
+    var id: Int
+    var room: String
+    var startTs: Double
+    var cls: String
+    var earCls: String
+    var heard: String
 }
 
 /// Reply to answering several sounds at once.

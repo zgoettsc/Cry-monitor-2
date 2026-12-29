@@ -24,6 +24,7 @@ struct ImproveView: View {
                 exportSection
                 if let ear {
                     if ear.hasKey { testSection(ear) } else { keySection }
+                    if let d = ear.disagreements, !d.isEmpty { listenSection(d) }
                     if let r = ear.result { resultSection(r) }
                 }
             }
@@ -104,6 +105,42 @@ struct ImproveView: View {
         } footer: {
             Text("\(ear.model) hears each clip without seeing your tag, so its answers can be marked against yours. It never changes your tags and takes no part in alerts.")
         }
+    }
+
+    private func listenSection(_ items: [Disagreement]) -> some View {
+        Section {
+            ForEach(items) { d in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(d.room) · \(Date(timeIntervalSince1970: d.startTs).formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                    Text("You: \(SoundClass.title(d.cls)). AI: \(SoundClass.title(d.earCls)).").fontWeight(.medium)
+                    if !d.heard.isEmpty {
+                        Text(d.heard).font(.system(size: 14)).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 12) {
+                        Button { Task { await state.run { try await AudioService.shared.playTag(d.id) } } } label: {
+                            Label("Play", systemImage: "play.fill")
+                        }
+                        Button("Keep") { settle(d, d.cls) }
+                        Menu("Change") {
+                            ForEach(SoundClass.all.filter { $0 != d.cls }, id: \.self) { cls in
+                                Button(SoundClass.title(cls)) { settle(d, cls) }
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("Worth a second listen")
+        } footer: {
+            Text("Only your answer counts. When the list is empty, Wren learns from anything you changed.")
+        }
+    }
+
+    private func settle(_ d: Disagreement, _ cls: String) {
+        call("POST", "system/second-ear/settle/\(d.id)", body: ["cls": cls])
     }
 
     private func resultSection(_ r: SecondEarMarks) -> some View {

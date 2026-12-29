@@ -26,7 +26,7 @@ import soundfile as sf
 
 from ..audio.store import wav_bytes
 from ..config import CLASSES, settings
-from ..db import Label, get_setting, now_ts, session, set_setting
+from ..db import Label, Room, get_setting, now_ts, session, set_setting
 from .classifier import GUARDED
 
 log = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ MODEL = "gpt-6.3-astra"
 MAX_SECONDS = 20
 DOLLARS_PER_CLIP = 0.03          # a cautious guess: a few seconds of audio, the question, a short answer
 RESULTS_KEY = "second_ear_results"
+SETTLED_KEY = "second_ear_settled"      # tags the person has listened to again
 STATE_KEY = "second_ear_state"
 
 ASK = """This is a short recording from a microphone in a young child's bedroom at home. A family
@@ -174,12 +175,26 @@ class SecondEar:
         return [(l.id, l.audio_path) for l in s.query(Label).order_by(Label.id).all()
                 if l.audio_path and str(l.id) not in done and Path(l.audio_path).exists()]
 
+    @staticmethod
+    def disagreements(s) -> list[dict]:
+        """Tags where one of you heard something to alert for and the other did
+        not, until the person has listened again and settled it."""
+        settled = set(get_setting(s, SETTLED_KEY) or [])
+        results = get_setting(s, RESULTS_KEY) or {}
+        names = {r.id: r.name for r in s.query(Room).all()}
+        return [{"id": l.id, "room": names.get(l.room_id, ""), "start_ts": l.start_ts, "cls": l.cls,
+                 "ear_cls": results[str(l.id)]["kind"], "heard": results[str(l.id)].get("heard") or ""}
+                for l in s.query(Label).order_by(Label.start_ts).all()
+                if str(l.id) in results and l.id not in settled and l.audio_path
+                and (l.cls in GUARDED) != (results[str(l.id)]["kind"] in GUARDED)]
+
     def status(self) -> dict:
         with session() as s:
             results = get_setting(s, RESULTS_KEY) or {}
             tags = {l.id: (l.cls, l.room_id) for l in s.query(Label).all()}
             state = get_setting(s, STATE_KEY) or {}
             waiting = len(self._todo(s))
+            differ = self.disagreements(s)
         pairs = [(tags[int(i)][0], r["kind"]) for i, r in results.items() if int(i) in tags]
         rooms: dict[str, list] = {}
         for i, r in results.items():
@@ -188,6 +203,7 @@ class SecondEar:
         return {"has_key": load_key() is not None, "running": self._busy, "waiting": waiting,
                 "cost": round(waiting * DOLLARS_PER_CLIP, 2), "model": MODEL, "message": state.get("message"),
                 "finished_at": state.get("finished_at"), "result": mark(pairs) if pairs else None,
+                "disagreements": differ,
                 "rooms": {rid: mark(p) for rid, p in rooms.items()}}
 
     def start(self) -> bool:
