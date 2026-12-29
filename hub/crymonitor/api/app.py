@@ -301,7 +301,7 @@ def create_app(pipeline=None) -> FastAPI:
             class _Locked:
                 def run(self, w):
                     return pipeline.embed(w)
-            return trainer.train_room(room_id, _Locked())
+            return trainer.train_room(room_id, _Locked(), pipeline.class_names)
 
     def maybe_train(room_id: int) -> None:
         if trainer.untrained_label_count(room_id) >= settings.auto_train_new_labels:

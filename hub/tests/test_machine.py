@@ -176,3 +176,40 @@ def test_an_older_database_gains_the_new_column(tmp_path):
         s.add(dbmod.Event(room_id=1, start_ts=1, end_ts=2, machine_on=False))
         s.commit()
         assert s.query(dbmod.Event).one().machine_on is False
+
+
+def test_a_room_model_must_prove_itself_on_unseen_nights():
+    """Plenty of examples is not enough. A model that misses the crying on a new
+    night gets no say; one that catches it does; an older saved model does not."""
+    from crymonitor.detect.classifier import Head, with_safety_net
+    from crymonitor.detect.train import _fit_head, prove
+    rng = np.random.default_rng(12)
+    cry_i, talk = CLASSES.index("cry"), CLASSES.index("talking")
+    y = np.array(([cry_i] * 40 + [talk] * 40) * 2)
+    nights = np.repeat([1, 2], 80)
+    general = np.full((160, len(CLASSES)), 0.01)
+    general[y == cry_i, cry_i], general[y == talk, talk] = 0.8, 0.8
+
+    same = rng.normal(size=(160, 8)); same[y == cry_i, 0] += 8           # crying looks alike every night
+    differs = rng.normal(size=(160, 8))                                   # each night's crying looks new
+    differs[(y == cry_i) & (nights == 1), 0] += 8
+    differs[(y == cry_i) & (nights == 2), 0] -= 8
+    good, seen = prove(same, y, nights, general)
+    assert good[cry_i] and seen["room"]["recall"] > 0.9
+    bad, seen = prove(differs, y, nights, general)
+    assert not bad[cry_i] and seen["room"]["recall"] < 0.6 and seen["together"]["recall"] == 1.0
+
+    head = _fit_head(differs, y, nights)
+    assert head.counts[cry_i] >= 30 and head.nights[cry_i] == 2 and not head.earned("cry")
+    quiet = np.full(len(CLASSES), 0.0); quiet[talk] = 1.0
+    assert with_safety_net(head, quiet, general[0])[cry_i] >= 0.8        # the general model still decides
+
+
+def test_calling_out_is_protected_too():
+    from crymonitor.detect.classifier import Head, with_safety_net
+    n = len(CLASSES)
+    call, bg = CLASSES.index("calling"), CLASSES.index("background")
+    head = Head(np.zeros((1, n)), np.zeros(n), np.zeros(1), np.ones(1))
+    room, general = np.zeros(n), np.zeros(n)
+    room[bg], general[call], general[bg] = 1.0, 0.7, 0.3
+    assert with_safety_net(head, room, general)[call] == 0.7

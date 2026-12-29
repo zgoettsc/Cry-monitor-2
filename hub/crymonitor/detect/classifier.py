@@ -110,11 +110,14 @@ class FallbackMapper:
 
 
 # Sounds a parent must never miss. For these the general model always counts:
-# a room's own model may lower their score only once it has heard enough real
-# examples of them, on more than one night, to be trusted with that.
-GUARDED = ("cry", "scream")
+# a room's own model may lower their score only once it has shown, on nights it
+# was not trained on, that it catches them at least as well as the general model.
+# (Having enough examples is not proof: a model with plenty still caught only a
+# quarter of the crying on a new night.)
+GUARDED = ("cry", "scream", "calling")
 EARNED_WINDOWS = 30
 EARNED_NIGHTS = 2
+EARNED_RECALL = 0.8
 
 
 class Head:
@@ -122,12 +125,15 @@ class Head:
 
     def __init__(self, W: np.ndarray, b: np.ndarray, mu: np.ndarray, sd: np.ndarray,
                  classes: tuple[str, ...] = CLASSES, counts: Optional[np.ndarray] = None,
-                 nights: Optional[np.ndarray] = None) -> None:
+                 nights: Optional[np.ndarray] = None, proven: Optional[np.ndarray] = None) -> None:
         self.W, self.b, self.mu, self.sd, self.classes = W, b, mu, sd, tuple(classes)
         n = len(self.classes)
         # Training windows and distinct nights behind each class.
         self.counts = np.zeros(n, dtype=int) if counts is None else np.asarray(counts, dtype=int)
         self.nights = np.zeros(n, dtype=int) if nights is None else np.asarray(nights, dtype=int)
+        # Passed the unseen-nights test (see train.prove). Models saved before
+        # that test existed have not, so they lose any say they had.
+        self.proven = np.zeros(n, dtype=bool) if proven is None else np.asarray(proven, dtype=bool)
 
     def probs(self, emb: np.ndarray) -> np.ndarray:
         z = ((emb - self.mu) / self.sd) @ self.W + self.b
@@ -137,24 +143,25 @@ class Head:
 
     def earned(self, cls: str) -> bool:
         i = self.classes.index(cls)
-        return bool(self.counts[i] >= EARNED_WINDOWS and self.nights[i] >= EARNED_NIGHTS)
+        return bool(self.proven[i] and self.counts[i] >= EARNED_WINDOWS and self.nights[i] >= EARNED_NIGHTS)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(path, W=self.W, b=self.b, mu=self.mu, sd=self.sd, classes=np.array(self.classes),
-                 counts=self.counts, nights=self.nights)
+                 counts=self.counts, nights=self.nights, proven=self.proven)
 
     @classmethod
     def load(cls, path: Path) -> "Head":
         d = np.load(path, allow_pickle=False)
         return cls(d["W"], d["b"], d["mu"], d["sd"], tuple(str(c) for c in d["classes"]),
-                   d["counts"] if "counts" in d else None, d["nights"] if "nights" in d else None)
+                   d["counts"] if "counts" in d else None, d["nights"] if "nights" in d else None,
+                   d["proven"] if "proven" in d else None)
 
 
 def with_safety_net(head: Head, head_p: np.ndarray, general_p: np.ndarray) -> np.ndarray:
     """Combine the room's model with the general one.
 
-    For cry and scream the result is never below the general model's score
+    For cry, scream and calling out the result is never below the general model's score
     until the room's model has earned the right to lower it; after that the
     general score still carries 30% of the weight. Every other class comes
     from the room's model, scaled into what is left.
