@@ -28,7 +28,7 @@ from .classifier import (EARNED_NIGHTS, EARNED_RECALL, EARNED_WINDOWS, GUARDED, 
 
 log = logging.getLogger(__name__)
 MIN_LABELS = 8
-TRAINING_RULES = 5       # raise when training changes enough that every room should be refitted
+TRAINING_RULES = 6       # raise when training changes enough that every room should be refitted
 
 
 def fit_softmax(X: np.ndarray, y: np.ndarray, n_classes: int, l2: float = 1.0) -> tuple[np.ndarray, np.ndarray]:

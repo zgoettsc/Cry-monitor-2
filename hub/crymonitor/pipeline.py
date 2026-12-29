@@ -18,6 +18,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from .audio.features import Baseline, FeatureExtractor
+from .audio.machine import RULES as MACHINE_RULES
 from .audio.machine import Background, MachineTracker, describe, two_backgrounds, was_on
 from .audio.ring_buffer import RingBuffer
 from .audio.store import RollingAudioStore
@@ -303,13 +304,20 @@ class Pipeline:
                 st = self.rooms.get(room_id)
                 if st is None:
                     continue
-                if not st.machine.knows_both():
-                    found = self.find_backgrounds(room_id)
-                    if found and not st.machine.knows_both():
+                with session() as s:
+                    stale = get_setting(s, f"machine_rules:{room_id}", 0) != MACHINE_RULES
+                if stale or not st.machine.knows_both():
+                    found = self.find_backgrounds(room_id, hours=72)
+                    if found and (stale or not st.machine.knows_both()):
                         st.machine.on, st.machine.off = found
+                        st.machine.is_on = None          # work it out again from what is heard now
                         self._save_machine(st)
                         log.info("Room %s: sound machine found in past audio: on about %.0f dBFS, off about %.0f dBFS",
                                  room_id, found[0].dbfs, found[1].dbfs)
+                if stale:
+                    with session() as s:
+                        set_setting(s, f"machine_rules:{room_id}", MACHINE_RULES)
+                        s.commit()
                 if st.machine.knows_both():
                     n = self.mark_past_events(room_id)
                     if n:
@@ -360,6 +368,12 @@ class Pipeline:
                 set_setting(s, f"machine_marked:{room_id}", rows[-1].id)
                 s.commit()
         return done
+
+    @staticmethod
+    def _is_night(st: RoomState, ts: float) -> bool:
+        """8 pm to 7 am at home."""
+        tz = next((r[1] for r in st.user_rules.values()), "America/Chicago")
+        return not 7 <= local_time(ts, tz).hour < 20
 
     def _save_machine(self, st: RoomState) -> None:
         st.machine.dirty = False
@@ -523,7 +537,7 @@ class Pipeline:
         self._trace(st, end_ts, f.dbfs, f.novelty, probs if active else None)
         if st.event is None and end_ts - st.baseline_saved > 300:
             self._save_baseline(st, end_ts)
-            st.machine.settle()
+            st.machine.settle(night=self._is_night(st, end_ts))
             if st.machine.dirty:
                 self._save_machine(st)
 

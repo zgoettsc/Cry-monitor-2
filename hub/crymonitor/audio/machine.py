@@ -27,7 +27,9 @@ STEADY_FLUX_DB = 3.0     # half-second to half-second change; a voice swings by 
 ON_WINDOWS = 10          # 5.5 s looked at before calling "on"
 OFF_WINDOWS = 6          # 3.5 s looked at before calling "off" ...
 OFF_NEEDED = 3           # ... of which this many must be far too quiet for a running machine
-REPLACE_AFTER = 4        # settled looks (5 min apart) at a new background before it replaces an old one
+REPLACE_AFTER = 4        # settled looks (5 min apart) at a new background before it is believed
+REPLACE_KNOWN = 24       # ... and before it replaces one of two already known: about two hours
+RULES = 2                # raise to have every room find its two backgrounds again from past audio
 
 
 @dataclass
@@ -114,16 +116,16 @@ class MachineTracker:
     def background(self) -> Optional[Background]:
         return None if self.is_on is None else (self.on if self.is_on else self.off)
 
-    def settle(self) -> None:
+    def settle(self, night: bool = True) -> None:
         """Called every few minutes with no sound in progress: learn from the last 30 s."""
         if len(self._recent) < 60:
             return
         rows = np.stack([b for b, _ in self._recent])
         if float(np.median(np.mean(np.abs(np.diff(rows, axis=0)), axis=1))) >= STEADY_FLUX_DB:
             return
-        self.learn(describe(rows, float(np.median([d for _, d in self._recent]))))
+        self.learn(describe(rows, float(np.median([d for _, d in self._recent]))), night)
 
-    def learn(self, seen: Background) -> None:
+    def learn(self, seen: Background, night: bool = True) -> None:
         for name in ("on", "off"):
             known = getattr(self, name)
             if known is not None and float(np.mean(np.abs(seen.typical - known.typical))) <= SAME_DB:
@@ -135,12 +137,19 @@ class MachineTracker:
                 self._new, self._new_seen = None, 0
                 self.dirty = True
                 return
+        # The children sleep with the machine on, so its level is only relearned at
+        # night. A fan or heater running by day once took its place, and every
+        # tag made over the real machine was then measured against the wrong level.
+        both = self.knows_both()
+        if both and not night and abs(apart(seen, self.on)) <= abs(apart(seen, self.off)):   # type: ignore[arg-type]
+            self._new, self._new_seen = None, 0
+            return
         # Not one we know. Ask for a few looks before believing it.
         if self._new is not None and float(np.mean(np.abs(seen.typical - self._new.typical))) <= SAME_DB:
             self._new_seen += 1
         else:
             self._new, self._new_seen = seen, 1
-        if self._new_seen < REPLACE_AFTER:
+        if self._new_seen < (REPLACE_KNOWN if both else REPLACE_AFTER):
             return
         new, self._new, self._new_seen = seen, None, 0
         self.dirty = True
