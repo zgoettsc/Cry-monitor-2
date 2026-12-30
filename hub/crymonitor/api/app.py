@@ -47,6 +47,7 @@ class LoginIn(BaseModel):
 class RoomIn(BaseModel):
     name: Optional[str] = None
     shadow_mode: Optional[bool] = None
+    only_asleep: Optional[bool] = None      # alert only while the sound machine is on
     alert_classes: Optional[list[str]] = None
     sensitivity: Optional[float] = Field(default=None, ge=0, le=1)
 
@@ -164,9 +165,8 @@ def needs_review_filter(db: Session, room_id: int):
                 Event.start_ts >= _review_cleared(db, room_id),
                 # The children sleep only with the sound machine on. Sounds from
                 # when it was known to be off stay in the list but do not ask,
-                # unless they alerted or someone flagged them.
-                or_(Event.machine_on.is_(None), Event.machine_on.is_(True), Event.alerted.is_(True),
-                    Event.flagged.is_(True)),
+                # unless someone pressed "Not a cry" on them.
+                or_(Event.machine_on.is_(None), Event.machine_on.is_(True), Event.flagged.is_(True)),
                 or_(Event.flagged.is_(True), Event.would_alert.is_(True), Event.alerted.is_(True),
                     Event.cls.in_(REVIEW_KINDS),
                     # ...and, unless it is quieter than the room's "hide below" level:
@@ -187,6 +187,8 @@ def _room_out(r: Room, db: Session, pipeline=None) -> dict:
     recent = db.query(TracePoint.novelty).filter(TracePoint.room_id == r.id).order_by(
         TracePoint.ts.desc()).limit(27).all()
     return {"novelty": live["novelty"], "active": live["active"], "machine_on": live.get("machine_on"),
+            "only_asleep": bool(get_setting(db, f"only_asleep:{r.id}", False)),
+            "alerts_paused": bool(live.get("alerts_paused")),
             "last_event": None if last is None else {"cls": last.cls, "start_ts": last.start_ts,
                                                      "end_ts": last.end_ts, "alerted": last.alerted},
             "recent": [round(float(x[0]), 1) for x in reversed(recent)],
@@ -442,7 +444,11 @@ def create_app(pipeline=None) -> FastAPI:
             if bad:
                 raise HTTPException(422, f"Unknown classes: {bad}")
             r.alert_classes = body.alert_classes
+        if body.only_asleep is not None:
+            set_setting(db, f"only_asleep:{room_id}", body.only_asleep)
         db.commit()
+        if pipeline is not None:
+            pipeline.refresh()
         return _room_out(r, db, pipeline)
 
     @app.delete("/rooms/{room_id}")

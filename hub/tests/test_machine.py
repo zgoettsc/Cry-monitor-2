@@ -312,3 +312,35 @@ def test_a_damaged_machine_level_is_found_again_from_past_audio(hub):
     assert abs(float(np.mean(on.typical - good.on.typical))) < 1.5
     with session() as s:
         assert get_setting(s, "machine_rules:1", 0) == 2
+
+
+def test_alerts_wait_for_the_machine_only_when_asked_to(hub):
+    """Off: alerts as always. On: silent while the machine is known to be off,
+    alerting with it on or when Wren cannot tell, and a word if it stops at night."""
+    from crymonitor.db import session, set_setting
+    from .test_pipeline import _setup
+    pipe, clock, pusher = hub
+    _setup(pipe)
+    st, t = pipe.rooms[1], both(np.random.default_rng(31))
+    st.machine.on, st.machine.off = t.on, t.off
+
+    def hears(level, seed):
+        rng = np.random.default_rng(seed)
+        push(pipe, clock, 1, sound_machine(40, rng, level))
+        clock.t += 120
+        pusher.sent.clear()
+        push(pipe, clock, 1, sound_machine(20, rng, level) + cry(20, level=0.3))
+        push(pipe, clock, 1, sound_machine(20, rng, level))
+        return [a.body for _, a in pusher.sent if a.event_id]
+    assert hears(0.002, 1) and st.machine.is_on is False
+    with session() as s:
+        set_setting(s, "only_asleep:1", True)
+        s.commit()
+    pipe.refresh()
+    assert hears(0.002, 2) == [] and pipe.live_status(1)["alerts_paused"]
+    assert hears(0.05, 3) and st.machine.is_on is True and not pipe.live_status(1)["alerts_paused"]
+    pusher.sent.clear()
+    push(pipe, clock, 1, sound_machine(20, np.random.default_rng(4), 0.002))       # 2 am: it stops
+    assert ["alerts are paused" in a.body for _, a in pusher.sent] == [True]
+    st.machine.is_on = None
+    assert not pipe.live_status(1)["alerts_paused"]

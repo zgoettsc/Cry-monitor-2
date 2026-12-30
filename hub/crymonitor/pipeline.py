@@ -109,6 +109,7 @@ class RoomState:
     recent_progress: dict = field(default_factory=dict)
     last_alert: dict = field(default_factory=dict)     # user_id -> when this room last alerted them
     machine: MachineTracker = field(default_factory=MachineTracker)    # sound machine on or off
+    only_asleep: bool = False       # alert only while the sound machine runs (per room, off unless chosen)
     open_db: float = OPEN_NOVELTY_DB   # dB above the sound machine that starts a clip (per room)
 
 
@@ -165,6 +166,7 @@ class Pipeline:
                     self.rooms[room.id] = st
                 st.alert_classes = tuple(room.alert_classes or ())
                 st.sensitivity, st.shadow = room.sensitivity, room.shadow_mode
+                st.only_asleep = bool(get_setting(s, f"only_asleep:{room.id}", False))
                 # How far above the sound machine a sound must be to start a clip.
                 # A person can raise it per room; it only affects sounds from now on.
                 want = float((get_setting(s, f"levels:{room.id}") or {}).get("trigger_db", OPEN_NOVELTY_DB))
@@ -387,6 +389,8 @@ class Pipeline:
         if bg is None:
             return
         log.info("Room %s: sound machine %s", st.room_id, state)
+        if state == "off":
+            self._tell_paused(st, end_ts)
         st.fx.baseline.calibrate(np.stack([bg.top]))
         ev = st.event
         if state == "on" and ev is not None and ev.cls not in VOICES and not ev.would_alert \
@@ -578,7 +582,30 @@ class Pipeline:
         i = int(np.argmax(mean))
         return CLASSES[i], float(mean[i]), {c: round(float(v), 3) for c, v in zip(CLASSES, mean) if v >= 0.01}
 
+    @staticmethod
+    def alerts_paused(st: RoomState) -> bool:
+        """Only when the machine is known to be off. If Wren cannot tell, it alerts."""
+        return st.only_asleep and st.machine.is_on is False
+
+    def _tell_paused(self, st: RoomState, ts: float) -> None:
+        """The machine went off in the middle of the night, by itself or by hand:
+        say so, because this room has just stopped alerting."""
+        if not self.alerts_paused(st) or st.shadow or not self.pusher:
+            return
+        with session() as s:
+            room = s.get(Room, st.room_id)
+            for user in s.query(User).all():
+                prefs = s.get(UserRoomPrefs, (user.id, st.room_id))
+                if (prefs is not None and not prefs.enabled) or 5 <= local_time(ts, user.timezone).hour < 21:
+                    continue
+                alert = Alert(title=room.name if room else "Wren", room_id=st.room_id, event_id=0,
+                              body="The sound machine went off, so alerts are paused for this room.")
+                for dev in s.query(PushDevice).filter(PushDevice.user_id == user.id).all():
+                    self.pusher.send(dev.platform, dev.token, dev.sandbox, alert)
+
     def _consider_alerts(self, st: RoomState, ev: OpenEvent, now: float) -> None:
+        if self.alerts_paused(st):
+            return
         with session() as s:
             users = s.query(User).all()
             for user in users:
@@ -676,7 +703,8 @@ class Pipeline:
         if ev is not None and ev.n > 0:
             active = {"event_id": ev.id, "cls": ev.cls, "start_ts": ev.start_ts,
                       "alerted": ev.alerted, "would_alert": ev.would_alert}
-        return {"novelty": round(float(st.novelty), 1), "active": active, "machine_on": st.machine.is_on}
+        return {"novelty": round(float(st.novelty), 1), "active": active, "machine_on": st.machine.is_on,
+                "alerts_paused": self.alerts_paused(st)}
 
     def mute_event(self, event_id: int, user_id: int) -> None:
         """Stop repeat alerts to one person for an event still in progress."""
