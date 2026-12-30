@@ -10,6 +10,7 @@ struct RoomSettingsView: View {
     @State private var model: ModelInfo?
     @State private var name = ""
     @State private var shadow = true
+    @State private var onlyAsleep = false
     @State private var alertClasses: Set<String> = []
     @State private var roomSensitivity = 0.5
     @State private var training = false
@@ -91,6 +92,15 @@ struct RoomSettingsView: View {
                     Text("Room: learning mode")
                 } footer: {
                     Text("In learning mode Wren records what it would have alerted on, so you can check it before trusting it. Everything else is still logged on the graph.")
+                }
+                if current.onlyAsleep != nil {
+                    Section {
+                        Toggle("Only alert while the sound machine is on", isOn: $onlyAsleep)
+                    } header: {
+                        Text("Room: when asleep")
+                    } footer: {
+                        Text("Wren still listens all day, but alerts nobody about this room while the sound machine is off. If the machine stops between 9 pm and 5 am, Wren tells you that alerts are paused. If Wren cannot tell whether it is on, alerts still come.")
+                    }
                 }
                 Section("Room") {
                     TextField("Name", text: $name)
@@ -237,6 +247,7 @@ struct RoomSettingsView: View {
     private func load() async {
         name = room.name
         shadow = room.shadowMode
+        onlyAsleep = current.onlyAsleep ?? false
         alertClasses = Set(room.alertClasses)
         roomSensitivity = room.sensitivity
         await state.run { prefs = try await HubClient.shared.call("GET", "rooms/\(room.id)/prefs") }
@@ -268,8 +279,9 @@ struct RoomSettingsView: View {
         }
         if isOwner {
             let trimmed = name.trimmingCharacters(in: .whitespaces)
-            let roomBody: [String: Any] = ["name": trimmed.isEmpty ? room.name : trimmed, "shadow_mode": shadow,
+            var roomBody: [String: Any] = ["name": trimmed.isEmpty ? room.name : trimmed, "shadow_mode": shadow,
                                            "sensitivity": roomSensitivity]
+            if current.onlyAsleep != nil { roomBody["only_asleep"] = onlyAsleep }
             await state.run {
                 let _: Room = try await HubClient.shared.call("PATCH", "rooms/\(room.id)", body: roomBody)
             }

@@ -64,12 +64,14 @@ struct Room: Codable, Identifiable, Equatable {
     var health: String?             // ok | no_monitor | offline | silent (hubs before 2.0.7 send none)
     var healthSince: Double?
     var machineOn: Bool?            // sound machine running (nil = the hub cannot tell yet)
+    var onlyAsleep: Bool?           // alert only while the machine runs (nil = hub before 2.0.25)
+    var alertsPaused: Bool?         // that setting is holding alerts back right now
 
     /// What to say when nothing is going on in the room.
     var quietText: String {
         switch machineOn {
         case true?: return "Only the sound machine"
-        case false?: return "Sound machine is off"
+        case false?: return alertsPaused == true ? "Sound machine is off, alerts paused" : "Sound machine is off"
         case nil: return "Nothing above the background"
         }
     }

@@ -240,6 +240,7 @@ struct RoomTile: View {
         if !room.online { return StatusBadge(text: "OFFLINE", color: Theme.dim) }
         if room.micSilent { return StatusBadge(text: "NO SOUND", color: Theme.amber, textColor: Theme.amber) }
         if room.shadowMode { return StatusBadge(text: "LEARNING", color: Theme.amber, textColor: Theme.amber) }
+        if room.alertsPaused == true { return StatusBadge(text: "ALERTS PAUSED", color: Theme.amber, textColor: Theme.amber) }
         return StatusBadge(text: "LISTENING", color: Theme.green)
     }
 

@@ -317,7 +317,20 @@ def test_only_sounds_from_when_the_machine_was_on_ask_for_review(api):
                         confidence=0.9, would_alert=True, machine_on=on, alerted=alerted))
         s.commit()
     room = next(r for r in c.get("/rooms", headers=h).json() if r["id"] == rid)
-    assert room["unreviewed"] == 3 and "machine_on" in room
+    assert room["unreviewed"] == 2 and "machine_on" in room
     asked = c.get(f"/rooms/{rid}/events", params={"unreviewed": True}, headers=h).json()
-    assert sorted(str(e["machine_on"]) for e in asked) == ["False", "None", "True"]
+    assert sorted(str(e["machine_on"]) for e in asked) == ["None", "True"]     # not even one that alerted
     assert len(c.get(f"/rooms/{rid}/events", headers=h).json()) == 4         # daytime ones are still listed
+
+
+def test_only_asleep_is_off_until_chosen_and_reaches_the_pipeline(api):
+    c, pipe, *_ = api
+    h = {"Authorization": f"Bearer {_login(c).json()['token']}"}
+    room = c.post("/rooms", json={"name": "Bedroom"}, headers=h).json()
+    assert room["only_asleep"] is False and room["alerts_paused"] is False
+    c.patch(f"/rooms/{room['id']}", json={"shadow_mode": False}, headers=h)
+    assert pipe.rooms[room["id"]].only_asleep is False
+    got = c.patch(f"/rooms/{room['id']}", json={"only_asleep": True}, headers=h).json()
+    assert got["only_asleep"] is True and pipe.rooms[room["id"]].only_asleep is True
+    assert "alerts only with the machine on" in c.get("/system/diagnostics", headers=h).json()["text"]
+    assert c.patch(f"/rooms/{room['id']}", json={"only_asleep": False}, headers=h).json()["only_asleep"] is False

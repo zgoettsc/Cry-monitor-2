@@ -16,7 +16,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from .config import VERSION, settings
-from .db import Event, Label, Node, Room, TracePoint
+from .db import Event, Label, Node, Room, TracePoint, get_setting
 
 STARTED = time.time()
 
@@ -136,7 +136,8 @@ def build(db: Session, pipeline) -> str:
 
     for r in rooms.values():
         add("")
-        add(f"ROOM {r.name}  learning {'on' if r.shadow_mode else 'off'}  model v{r.model_version}"
+        add(f"ROOM {r.name}  learning {'on' if r.shadow_mode else 'off'}"
+            f"{'  alerts only with the machine on' if get_setting(db, f'only_asleep:{r.id}', False) else ''}  model v{r.model_version}"
             f"  sound-machine profile set {_ago(r.baseline_at or 0, now)}")
         if r.baseline:
             b = r.baseline
