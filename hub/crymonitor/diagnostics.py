@@ -68,6 +68,40 @@ def _pct(values: list[float], q: float) -> float:
     return v[min(len(v) - 1, int(q * len(v)))]
 
 
+VOICE_KINDS = ("cry", "scream", "calling")
+
+
+def asleep(evs: list, labels: list, elsewhere: list, most: int = 25) -> list[str]:
+    """What happened while the sound machine ran, which is when the child was in
+    bed: every alert there was or would have been, and the likeliest cries and
+    calls that stayed quiet. `elsewhere` is (room name, event) for other rooms,
+    to show when a sound was heard in two rooms at once."""
+    night = [e for e in evs if e.machine_on]
+    loud = [e for e in night if e.alerted or e.would_alert]
+    awake = sum(1 for e in evs if e.machine_on is False and (e.alerted or e.would_alert))
+    out = [f"  with the sound machine on (24 h): {len(night)} sounds, {len(loud)} alerts or would-be alerts;"
+           f" {awake} more with it off"]
+
+    def sure(e) -> float:
+        return sum(float((e.probs or {}).get(k, 0.0)) for k in VOICE_KINDS)
+
+    def line(e) -> str:
+        tags = sorted({l.cls for l in labels if l.start_ts < e.end_ts and l.end_ts > e.start_ts})
+        also = [f"{name} +{o.peak_novelty:.0f} dB" for name, o in elsewhere
+                if o.start_ts < e.end_ts and o.end_ts > e.start_ts]
+        return (f"    {_clock(e.start_ts)}  {e.cls} {e.confidence:.2f}  +{e.peak_novelty:.0f} dB  "
+                f"{e.end_ts - e.start_ts:.0f}s  cry/scream/call {sure(e):.2f}"
+                + (f"  you said: {', '.join(tags)}" if tags else "")
+                + (f"  also in {', '.join(sorted(set(also))[:3])}" if also else ""))
+    for e in sorted(loud, key=lambda e: e.start_ts)[-most:]:
+        out.append(line(e))
+    quiet = sorted((e for e in night if not (e.alerted or e.would_alert) and sure(e) >= 0.3), key=sure)[-10:]
+    if quiet:
+        out.append("  likeliest cries and calls that did not alert:")
+        out += [line(e) for e in sorted(quiet, key=lambda e: e.start_ts)]
+    return out
+
+
 def build(db: Session, pipeline) -> str:
     now = time.time()
     out: list[str] = []
@@ -143,6 +177,9 @@ def build(db: Session, pipeline) -> str:
         for lab in labs:
             counts[lab.cls] = counts.get(lab.cls, 0) + 1
         add("  your tags: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"))
+        others = [(rooms[e.room_id].name, e) for e in db.query(Event).filter(
+            Event.room_id != r.id, Event.start_ts >= now - 86400).all() if e.room_id in rooms]
+        out += asleep(evs, labs, others)
         recent = sorted(evs, key=lambda e: e.start_ts)[-15:]
         if recent:
             add("  latest sounds (time, guess, confidence, dB above profile, length, alert):")
