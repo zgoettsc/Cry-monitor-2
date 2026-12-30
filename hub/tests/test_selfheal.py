@@ -50,3 +50,17 @@ def test_tokens_are_hidden_in_reports():
     out = scrub(line)
     assert "eyJ" not in out and out.endswith("wren-remote [hidden]")
     assert scrub("nothing secret here, eyJ short") == "nothing secret here, eyJ short"
+
+
+def test_report_shows_what_happened_while_they_slept():
+    from types import SimpleNamespace as NS
+    from crymonitor.diagnostics import asleep
+
+    def ev(at, cls="cry", would=False, on=True, p=0.9):
+        return NS(start_ts=at, end_ts=at + 5, cls=cls, confidence=p, peak_novelty=9.0, probs={cls: p},
+                  alerted=False, would_alert=would, machine_on=on)
+    evs = [ev(100, would=True), ev(200, "calling", p=0.5), ev(300, "talking"), ev(400, would=True, on=False)]
+    lines = asleep(evs, [NS(cls="talking", start_ts=100, end_ts=104)], [("Other", ev(102))])
+    assert "3 sounds, 1 alerts" in lines[0] and "1 more with it off" in lines[0]
+    assert "you said: talking" in lines[1] and "also in Other" in lines[1]
+    assert "calling 0.50" in lines[3] and len(lines) == 4        # plain talking is not listed
