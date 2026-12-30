@@ -191,6 +191,8 @@ class Pipeline:
             for node in s.query(Node).all():
                 self._node_room[node.id] = node.room_id
                 self._hash_to_node[fnv1a_32(node.id)] = node.id
+            for rid, st in self.rooms.items():
+                self._notice_new_monitor(s, st, sorted(n for n, r in self._node_room.items() if r == rid))
             # Persist what we have heard from nodes.
             for nid, (ts, ip, rssi, fw) in list(self._node_seen.items()):
                 node = s.get(Node, nid)
@@ -377,9 +379,31 @@ class Pipeline:
         tz = next((r[1] for r in st.user_rules.values()), "America/Chicago")
         return not 7 <= local_time(ts, tz).hour < 20
 
+    @staticmethod
+    def _retire_levels(s, room_id: int, levels: dict, until: float) -> None:
+        """Keep the levels that held until now. A tag is always measured against
+        the levels of its own time, whatever monitor or volume came later."""
+        if not (levels.get("on") and levels.get("off")):
+            return
+        past = (get_setting(s, f"machine_history:{room_id}") or []) + [{"until": until, **levels}]
+        set_setting(s, f"machine_history:{room_id}", sorted(past, key=lambda p: p["until"])[-20:])
+
+    def _notice_new_monitor(self, s, st: RoomState, monitors: list[str]) -> None:
+        """A different monitor hears the same room at its own levels."""
+        known = get_setting(s, f"room_monitors:{st.room_id}")
+        if not monitors or known == monitors:
+            return
+        set_setting(s, f"room_monitors:{st.room_id}", monitors)
+        self._retire_levels(s, st.room_id, st.machine.to_json(), self.clock())
+        st.machine.fresh = True
+        log.info("Room %s: monitor is now %s; learning its levels", st.room_id, ", ".join(monitors))
+
     def _save_machine(self, st: RoomState) -> None:
         st.machine.dirty = False
         with session() as s:
+            for levels, looks in st.machine.retired:
+                self._retire_levels(s, st.room_id, levels, self.clock() - looks * 300)
+            st.machine.retired.clear()
             set_setting(s, f"machine:{st.room_id}", st.machine.to_json())
             s.commit()
 

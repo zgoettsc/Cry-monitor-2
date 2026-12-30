@@ -344,3 +344,56 @@ def test_alerts_wait_for_the_machine_only_when_asked_to(hub):
     assert ["alerts are paused" in a.body for _, a in pusher.sent] == [True]
     st.machine.is_on = None
     assert not pipe.live_status(1)["alerts_paused"]
+
+
+def test_old_tags_keep_the_levels_of_their_own_monitor(hub, tmp_path):
+    """A swapped monitor hears the machine at another level. Its levels are
+    learned the first night, and tags made on the old one are still measured
+    against the old ones."""
+    from types import SimpleNamespace as NS
+
+    import soundfile as sf
+    from crymonitor.db import Node, Room, get_setting, session, set_setting
+    from crymonitor.detect.train import build_dataset
+    pipe, clock, _ = hub
+    rng = np.random.default_rng(41)
+    old = both(rng)
+    with session() as s:
+        s.add(Room(id=1, name="Bedroom"))
+        s.flush()
+        s.add(Node(id="old", room_id=1))
+        s.add(Node(id="new"))
+        set_setting(s, "machine:1", old.to_json())
+        s.commit()
+    pipe.refresh()
+    st = pipe.rooms[1]
+    feed(st.machine, sound_machine(62, rng, 0.05))
+    st.machine.settle()
+    assert not st.machine.fresh                                  # the same monitor: nothing to relearn
+    with session() as s:
+        s.get(Node, "old").room_id, s.get(Node, "new").room_id = None, 1
+        s.commit()
+    clock.t += 1000
+    pipe.refresh()
+    assert st.machine.fresh
+    swapped = clock.t
+    for _ in range(4):                                           # twenty minutes of the first night
+        clock.t += 300
+        feed(st.machine, sound_machine(31, rng, 0.015))
+        st.machine.settle(night=True)
+    assert st.machine.on.dbfs < old.on.dbfs - 8 and not st.machine.fresh
+    pipe._save_machine(st)
+    with session() as s:
+        history, now = get_setting(s, "machine_history:1"), get_setting(s, "machine:1")
+    # Six seconds of crying, then six of only the old, louder machine.
+    x = sound_machine(12, rng, 0.05)
+    x[:6 * SR] += cry(6, level=0.4)
+    sf.write(tmp_path / "t.wav", x, SR)
+    emb = NS(run=lambda w: (np.zeros(1024), np.zeros(4)))
+
+    def kinds(at, past):
+        _, y, _ = build_dataset([NS(cls="cry", audio_path=str(tmp_path / "t.wav"), start_ts=at)], emb,
+                                profiles=[np.array(now[k]["top"]) for k in ("on", "off")], history=past)
+        return [CLASSES[i] for i in y]
+    assert "background" in kinds(swapped - 500, history)         # the pause is still seen as a pause
+    assert "background" not in kinds(swapped - 500, None)        # what used to happen: all of it "crying"
