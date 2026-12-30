@@ -219,7 +219,8 @@ def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Ch
                   baseline: Optional[np.ndarray] = None,
                   profiles: Optional[list[np.ndarray]] = None,
                   scores_out: Optional[list] = None,
-                  clips_out: Optional[list] = None
+                  clips_out: Optional[list] = None,
+                  history: Optional[list[dict]] = None
                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Embeddings, classes and nights for training.
 
@@ -256,7 +257,9 @@ def build_dataset(labels: list[Label], embedder: Embedder, tz: str = "America/Ch
         kinds = [cls] * len(windows)
         if fx is not None and lab.cls not in UNSORTED:
             bands = [fx.mel.frames_db(w).mean(axis=0) for w in windows]
-            fx.baseline.bands_db = pick_profile(np.concatenate([fx.mel.frames_db(w) for w in windows]), known)
+            then = next((p for p in history or [] if lab.start_ts < p["until"]), None)
+            levels = known if then is None else [np.asarray(then[k]["top"], dtype=np.float64) for k in ("on", "off")]
+            fx.baseline.bands_db = pick_profile(np.concatenate([fx.mel.frames_db(w) for w in windows]), levels)
             rise = [fx.novelty_of(b) for b in bands]
             if max(rise) >= PRESENT_DB:
                 kinds = [cls if r >= PRESENT_DB else bg if r < GAP_DB else None for r in rise]
@@ -295,7 +298,8 @@ def gather(s, embedder: Embedder) -> Optional[dict]:
         scores: list = []
         clips: list = []
         X, y, nights = build_dataset(labels, embedder, baseline=room.baseline, scores_out=scores, clips_out=clips,
-                                     profiles=profiles if len(profiles) == 2 else None)
+                                     profiles=profiles if len(profiles) == 2 else None,
+                                     history=get_setting(s, f"machine_history:{room.id}"))
         if len(y):
             parts.append((X, y, nights, np.array(scores), np.array(clips) + 1_000_000 * room.id,
                           np.full(len(y), room.id)))

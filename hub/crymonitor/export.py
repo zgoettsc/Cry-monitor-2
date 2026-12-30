@@ -45,5 +45,6 @@ def build(pipeline, tz: str = "America/Chicago") -> Path:
                           "seconds": round(lab.end_ts - lab.start_ts, 1), "second_ear": ear.get(str(lab.id))})
         z.writestr("clips.json", json.dumps({
             "hub": VERSION, "kinds": list(CLASSES), "clips": clips,
-            "rooms": {str(r): get_setting(s, f"machine:{r}") for r in sorted(rooms)}}, indent=1))
+            "rooms": {str(r): get_setting(s, f"machine:{r}") for r in sorted(rooms)},
+            "earlier_levels": {str(r): get_setting(s, f"machine_history:{r}") or [] for r in sorted(rooms)}}, indent=1))
     return out

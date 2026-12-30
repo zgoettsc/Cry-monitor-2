@@ -70,6 +70,8 @@ class MachineTracker:
     _new: Optional[Background] = field(default=None, repr=False)
     _new_seen: int = field(default=0, repr=False)
     dirty: bool = False                  # something worth saving changed
+    fresh: bool = False                  # new monitor in the room: believe its levels sooner
+    retired: list = field(default_factory=list, repr=False)     # (levels just replaced, looks it took)
 
     def knows_both(self) -> bool:
         return self.on is not None and self.off is not None and apart(self.on, self.off) >= APART_DB
@@ -132,6 +134,7 @@ class MachineTracker:
                 known.typical = known.typical + 0.2 * (seen.typical - known.typical)
                 known.top = known.top + 0.2 * (seen.top - known.top)
                 known.dbfs += 0.2 * (seen.dbfs - known.dbfs)
+                self.fresh = self.fresh and name != "on"
                 if self.knows_both():
                     self.is_on = name == "on"      # half a quiet minute at a known level settles it
                 self._new, self._new_seen = None, 0
@@ -149,8 +152,9 @@ class MachineTracker:
             self._new_seen += 1
         else:
             self._new, self._new_seen = seen, 1
-        if self._new_seen < (REPLACE_KNOWN if both else REPLACE_AFTER):
+        if self._new_seen < (REPLACE_KNOWN if both and not self.fresh else REPLACE_AFTER):
             return
+        looks, before = self._new_seen, self.to_json()
         new, self._new, self._new_seen = seen, None, 0
         self.dirty = True
         if self.on is None and self.off is None:
@@ -166,8 +170,10 @@ class MachineTracker:
             # A new volume or a new spot for the monitor: it replaces whichever it is nearer to.
             is_on = abs(apart(new, self.on)) <= abs(apart(new, self.off))
             if is_on and apart(new, self.off) >= APART_DB:
-                self.on, self.is_on = new, True
+                self.retired.append((before, looks))
+                self.on, self.is_on, self.fresh = new, True, False
             elif not is_on and apart(self.on, new) >= APART_DB:
+                self.retired.append((before, looks))
                 self.off, self.is_on = new, False
 
     def tagged_on(self, seen: Background) -> None:
